@@ -1,0 +1,12 @@
+[Unit]
+Description=NEXUS-PROXY Smart Subscription Service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/nexus-proxy/sub_server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

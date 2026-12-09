@@ -1,0 +1,44 @@
+name: Build and Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract tag version
+        id: get_version
+        run: |
+          TAG_NAME=${GITHUB_REF#refs/tags/}
+          CLEAN_VERSION=${TAG_NAME#v}
+          echo "tag=${TAG_NAME}" >> $GITHUB_OUTPUT
+          echo "version=${CLEAN_VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Sync version in scripts
+        run: |
+          sed -i "s/^VERSION=.*/VERSION=\"${{ steps.get_version.outputs.version }}\"/" build.sh
+          sed -i "s/^VERSION=.*/VERSION=\"${{ steps.get_version.outputs.version }}\"/" quick-install.sh
+
+      - name: Build release archive and SHA256SUMS
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.get_version.outputs.tag }}
+          name: Release ${{ steps.get_version.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/nexus-proxy-v${{ steps.get_version.outputs.version }}.tar.gz
+            dist/SHA256SUMS
