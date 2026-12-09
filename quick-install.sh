@@ -3,7 +3,7 @@ set -euo pipefail
 
 GITHUB_REPO="zavoruev-ai-pro/nexus"
 VERSION="2.0.0"
-ARCHIVE_NAME="nexus-v${VERSION}.tar.gz"
+ARCHIVE_NAME="nexus-proxy-v${VERSION}.tar.gz"
 TMP_DIR="/tmp/nexus-install-$$"
 
 GREEN='\033[0;32m'
