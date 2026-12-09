@@ -110,6 +110,8 @@ def build_singbox_config(env):
             "auto_detect_interface": True
         }
     }
+    return json.dumps(config, indent=2, ensure_ascii=False)
+
 def build_clash_config(env):
     server_addr = env["USER_DOMAIN"] if env.get("USE_HTTPS") == "true" and env.get("USER_DOMAIN") else env["SERVER_IP"]
     return f"""port: 7890
@@ -206,4 +208,3 @@ if __name__ == "__main__":
     server = HTTPServer((bind_host, port), SubHandler)
     server.serve_forever()
 
-    return json.dumps(config, indent=2, ensure_ascii=False)

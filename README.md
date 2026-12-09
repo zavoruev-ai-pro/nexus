@@ -3,7 +3,7 @@
 
 ## Быстрая установка на чистый VPS (Ubuntu 22.04/24.04 или Debian 12)
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/zavoruev-ai-pro/nexus-proxy/main/quick-install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/zavoruev-ai-pro/nexus/main/quick-install.sh)
 ```
 
 ## Управление сервером
