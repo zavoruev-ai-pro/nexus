@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# ==============================================================================
+# Project:     NEXUS-PROXY (https://github.com)
+# Author:      zavoruev-ai-pro
+# Purpose:     Educational and research purposes only (Учебные и исследовательские цели)
+# Terms:       Commercial use or redistribution without permission is prohibited.
+#              Attribution to zavoruev-ai-pro/nexus is required for educational use.
+# Disclaimer:  Provided "AS IS" without warranty. The user is solely responsible
+#              for complying with applicable local laws.
+# ==============================================================================
 set -euo pipefail
 
 GREEN='\033[0;32m'
