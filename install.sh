@@ -355,8 +355,12 @@ find_best_sni() {
 configure_protocols() {
     log "Генерация криптографических ключей и настройка протоколов..."
     KEYS=$($XRAY_BIN x25519)
-    PRIV_KEY=$(echo "$KEYS" | awk '/Private key:/ {print $3}')
-    PUB_KEY=$(echo "$KEYS" | awk '/Public key:/ {print $3}')
+    PRIV_KEY=$(echo "$KEYS" | awk -F': ' '/Private[[:space:]]*[Kk]ey:/ {print $2}' | tr -d '[:space:]')
+    PUB_KEY=$(echo "$KEYS" | awk -F': ' '/(Public[[:space:]]*[Kk]ey|Password)/ {print $2}' | tr -d '[:space:]')
+
+    if [[ -z "$PRIV_KEY" || -z "$PUB_KEY" ]]; then
+        err "Не удалось сгенерировать ключи X25519. Вывод Xray: $KEYS"
+    fi
     USER_UUID=$($XRAY_BIN uuid)
     SHORT_ID=$(openssl rand -hex 8)
     XHTTP_PATH="/$(openssl rand -hex 5)"
