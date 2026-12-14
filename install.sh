@@ -1,4 +1,3 @@
-# install.sh (NEXUS-PROXY v2.0.0)
 #!/usr/bin/env bash
 # ==============================================================================
 # Project:     NEXUS-PROXY (https://github.com/zavoruev-ai-pro/nexus)
