@@ -21,10 +21,10 @@ PANEL_PORT=2053
 PANEL_PATH="/$(openssl rand -hex 6)"
 PANEL_USER="admin"
 PANEL_PASS="$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9')"
-SUB_PORT=2096
+SUB_PORT=2098
+INTERNAL_SUB_PORT=2098
 SUB_TOKEN="$(openssl rand -hex 16)"
 XRAY_BIN="/usr/local/x-ui/bin/xray-linux-amd64"
-COOKIE_FILE="/tmp/nexus_xui_cookie.txt"
 USER_DOMAIN=""
 USE_HTTPS="false"
 REALITY_DEST=""
@@ -71,6 +71,7 @@ prepare_system() {
     ufw allow 80/tcp >/dev/null
     ufw allow 443/tcp >/dev/null
     ufw allow 8443/tcp >/dev/null
+    ufw allow ${PANEL_PORT}/tcp >/dev/null
     ufw allow ${SUB_PORT}/tcp >/dev/null
     ufw --force enable >/dev/null
 }
@@ -261,7 +262,7 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
 
     location /sub/ {
-        proxy_pass http://127.0.0.1:${SUB_PORT}/sub/;
+        proxy_pass http://127.0.0.1:${INTERNAL_SUB_PORT}/sub/;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header User-Agent \$http_user_agent;
@@ -443,7 +444,7 @@ PANEL_PORT="$PANEL_PORT"
 PANEL_PATH="$PANEL_PATH"
 PANEL_USER="$PANEL_USER"
 PANEL_PASS="$PANEL_PASS"
-INTERNAL_SUB_PORT="2096"
+INTERNAL_SUB_PORT="$INTERNAL_SUB_PORT"
 SUB_PORT="$SUB_PORT"
 SUB_TOKEN="$SUB_TOKEN"
 SNI="$FOUND_SNI"
@@ -453,51 +454,82 @@ SHORT_ID="$SHORT_ID"
 XHTTP_PATH="$XHTTP_PATH"
 EOF
 
-    API_URL="http://127.0.0.1:${PANEL_PORT}${PANEL_PATH}"
-    curl -s -c "$COOKIE_FILE" -X POST "${API_URL}/login" -d "username=${PANEL_USER}&password=${PANEL_PASS}" >/dev/null
+    REALITY_SETTINGS=$(jq -n --arg uuid "$USER_UUID" '{
+        clients: [{id: $uuid, flow: "xtls-rprx-vision", email: "main@nexus", limitIp: 0, totalGB: 0, expiryTime: 0, enable: true}],
+        decryption: "none",
+        fallbacks: []
+    }')
 
-    REALITY_JSON=$(jq -n \
-        --arg uuid "$USER_UUID" --arg priv "$PRIV_KEY" --arg pub "$PUB_KEY" \
-        --arg sni "$FOUND_SNI" --arg dest "$REALITY_DEST" --arg sid "$SHORT_ID" \
-        '{
-            up: 0, down: 0, total: 0, remark: "NEXUS-REALITY-443", enable: true, expiryTime: 0,
-            listen: "", port: 443, protocol: "vless",
-            settings: ({clients: [{id: $uuid, flow: "xtls-rprx-vision", email: "main@nexus", limitIp: 0, totalGB: 0, expiryTime: 0, enable: true}], decryption: "none", fallbacks: []} | tostring),
-            streamSettings: ({
-                network: "tcp", security: "reality",
-                realitySettings: {
-                    show: false, xver: 0, dest: $dest, serverNames: [$sni],
-                    privateKey: $priv, minClient: "", maxClient: "", maxTimediff: 0, shortIds: [$sid],
-                    settings: {publicKey: $pub, fingerprint: "chrome", serverName: "", spiderX: "/"}
-                },
-                tcpSettings: {acceptProxyProtocol: false, header: {type: "none"}}
-            } | tostring),
-            sniffing: ({enabled: true, destOverride: ["http", "tls", "quic", "fakedns"]} | tostring)
-        }')
+    REALITY_STREAM=$(jq -n --arg priv "$PRIV_KEY" --arg pub "$PUB_KEY" --arg sni "$FOUND_SNI" --arg dest "$REALITY_DEST" --arg sid "$SHORT_ID" '{
+        network: "tcp",
+        security: "reality",
+        realitySettings: {
+            show: false,
+            xver: 0,
+            dest: $dest,
+            serverNames: [$sni],
+            privateKey: $priv,
+            minClient: "",
+            maxClient: "",
+            maxTimediff: 0,
+            shortIds: [$sid],
+            settings: {publicKey: $pub, fingerprint: "chrome", serverName: "", spiderX: "/"}
+        },
+        tcpSettings: {acceptProxyProtocol: false, header: {type: "none"}}
+    }')
 
-    curl -s -b "$COOKIE_FILE" -X POST "${API_URL}/panel/api/inbounds/add" -H "Content-Type: application/json" -d "$REALITY_JSON" >/dev/null
+    XHTTP_SETTINGS=$(jq -n --arg uuid "$USER_UUID" '{
+        clients: [{id: $uuid, flow: "", email: "xhttp@nexus", limitIp: 0, totalGB: 0, expiryTime: 0, enable: true}],
+        decryption: "none",
+        fallbacks: []
+    }')
 
-    XHTTP_JSON=$(jq -n \
-        --arg uuid "$USER_UUID" --arg priv "$PRIV_KEY" --arg pub "$PUB_KEY" \
-        --arg sni "$FOUND_SNI" --arg dest "$REALITY_DEST" --arg sid "$SHORT_ID" --arg path "$XHTTP_PATH" \
-        '{
-            up: 0, down: 0, total: 0, remark: "NEXUS-XHTTP-8443", enable: true, expiryTime: 0,
-            listen: "", port: 8443, protocol: "vless",
-            settings: ({clients: [{id: $uuid, flow: "", email: "xhttp@nexus", limitIp: 0, totalGB: 0, expiryTime: 0, enable: true}], decryption: "none", fallbacks: []} | tostring),
-            streamSettings: ({
-                network: "xhttp", security: "reality",
-                realitySettings: {
-                    show: false, xver: 0, dest: $dest, serverNames: [$sni],
-                    privateKey: $priv, minClient: "", maxClient: "", maxTimediff: 0, shortIds: [$sid],
-                    settings: {publicKey: $pub, fingerprint: "chrome", serverName: "", spiderX: "/"}
-                },
-                xhttpSettings: {path: $path, host: "", mode: "auto"}
-            } | tostring),
-            sniffing: ({enabled: true, destOverride: ["http", "tls", "quic", "fakedns"]} | tostring)
-        }')
+    XHTTP_STREAM=$(jq -n --arg priv "$PRIV_KEY" --arg pub "$PUB_KEY" --arg sni "$FOUND_SNI" --arg dest "$REALITY_DEST" --arg sid "$SHORT_ID" --arg path "$XHTTP_PATH" '{
+        network: "xhttp",
+        security: "reality",
+        realitySettings: {
+            show: false,
+            xver: 0,
+            dest: $dest,
+            serverNames: [$sni],
+            privateKey: $priv,
+            minClient: "",
+            maxClient: "",
+            maxTimediff: 0,
+            shortIds: [$sid],
+            settings: {publicKey: $pub, fingerprint: "chrome", serverName: "", spiderX: "/"}
+        },
+        xhttpSettings: {path: $path, host: "", mode: "auto"}
+    }')
 
-    curl -s -b "$COOKIE_FILE" -X POST "${API_URL}/panel/api/inbounds/add" -H "Content-Type: application/json" -d "$XHTTP_JSON" >/dev/null
-    rm -f "$COOKIE_FILE"
+    SNIFFING_JSON='{"enabled":true,"destOverride":["http","tls","quic","fakedns"]}'
+
+    systemctl stop x-ui
+    export REALITY_SETTINGS REALITY_STREAM XHTTP_SETTINGS XHTTP_STREAM SNIFFING_JSON
+    python3 - <<'PY'
+import os, sqlite3
+
+conn = sqlite3.connect("/etc/x-ui/x-ui.db")
+cur = conn.cursor()
+
+cur.execute("DELETE FROM inbounds WHERE port IN (443, 8443)")
+
+cur.execute("""
+    INSERT INTO inbounds (user_id, up, down, total, remark, enable, expiry_time, listen, port, protocol, settings, stream_settings, tag, sniffing)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+""", (1, 0, 0, 0, "NEXUS-REALITY-443", 1, 0, "", 443, "vless", os.environ["REALITY_SETTINGS"], os.environ["REALITY_STREAM"], "inbound-443", os.environ["SNIFFING_JSON"]))
+
+cur.execute("""
+    INSERT INTO inbounds (user_id, up, down, total, remark, enable, expiry_time, listen, port, protocol, settings, stream_settings, tag, sniffing)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+""", (1, 0, 0, 0, "NEXUS-XHTTP-8443", 1, 0, "", 8443, "vless", os.environ["XHTTP_SETTINGS"], os.environ["XHTTP_STREAM"], "inbound-8443", os.environ["SNIFFING_JSON"]))
+
+conn.commit()
+conn.close()
+PY
+    unset REALITY_SETTINGS REALITY_STREAM XHTTP_SETTINGS XHTTP_STREAM SNIFFING_JSON
+    systemctl start x-ui
+    sleep 2
 }
 
 deploy_files() {

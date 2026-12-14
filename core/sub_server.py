@@ -31,7 +31,7 @@ def build_singbox_config(env):
         "log": {"level": "warn", "timestamp": True},
         "dns": {
             "servers": [
-                {"tag": "remote-dns", "address": "https://1.1.1", "detour": "proxy"},
+                {"tag": "remote-dns", "address": "https://1.1.1.1/dns-query", "detour": "proxy"},
                 {"tag": "local-dns", "address": "local", "detour": "direct"}
             ],
             "rules": [
@@ -62,7 +62,7 @@ def build_singbox_config(env):
                 "type": "urltest",
                 "tag": "auto",
                 "outbounds": ["NEXUS-REALITY", "NEXUS-XHTTP"],
-                "url": "https://gstatic.com",
+                "url": "https://www.gstatic.com/generate_204",
                 "interval": "3m"
             },
             {
@@ -228,6 +228,6 @@ class SubHandler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     env = load_env()
     bind_host = "127.0.0.1" if env.get("USE_HTTPS") == "true" else "0.0.0.0"
-    port = int(env.get("INTERNAL_SUB_PORT", 2096))
+    port = int(env.get("INTERNAL_SUB_PORT", 2098))
     server = HTTPServer((bind_host, port), SubHandler)
     server.serve_forever()
