@@ -1,3 +1,6 @@
+# install.sh (NEXUS-PROXY v2.0.0)
+
+```bash
 #!/usr/bin/env bash
 # ==============================================================================
 # Project:     NEXUS-PROXY (https://github.com/zavoruev-ai-pro/nexus)
@@ -27,6 +30,7 @@ XRAY_BIN="/usr/local/x-ui/bin/xray-linux-amd64"
 COOKIE_FILE="/tmp/nexus_xui_cookie.txt"
 USER_DOMAIN=""
 USE_HTTPS="false"
+REALITY_DEST=""
 
 log() { echo -e "${GREEN}[NEXUS] $1${NC}"; }
 warn() { echo -e "${YELLOW}[!] $1${NC}"; }
@@ -47,7 +51,7 @@ ask_domain() {
     echo "          НАСТРОЙКА ДОМЕНА И HTTPS ДЛЯ ПОДПИСКИ     "
     echo "===================================================="
     echo "Если у вас есть домен, привязанный A-записью к IP этого сервера,"
-    echo "введите его ниже для выпуска TLS-сертификата и работы подписки по HTTPS."
+    echo "введите его ниже для выпуска TLS-сертификата, маскировки и HTTPS-подписки."
     read -p "Введите домен (или нажмите Enter, чтобы пропустить): " USER_DOMAIN
     USER_DOMAIN=$(echo "$USER_DOMAIN" | tr -d '[:space:]')
 }
@@ -164,10 +168,11 @@ EOF
         systemctl restart nginx >/dev/null 2>&1 || true
         return
     fi
+
     log "Настройка Nginx и выпуск TLS-сертификата для ${USER_DOMAIN}..."
     HTTPS_SUB_PORT=2087
     ufw allow ${HTTPS_SUB_PORT}/tcp >/dev/null
-    
+
     cat > "/etc/nginx/sites-available/nexus-sub" <<EOF
 server {
     listen 80;
@@ -234,6 +239,21 @@ server {
 }
 
 server {
+    listen 127.0.0.1:8444 ssl http2;
+    server_name ${USER_DOMAIN};
+    root /var/www/html;
+    index index.html;
+
+    ssl_certificate ${SSL_CERT_PATH};
+    ssl_certificate_key ${SSL_KEY_PATH};
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+
+server {
     listen ${HTTPS_SUB_PORT} ssl http2;
     server_name ${USER_DOMAIN};
     root /var/www/html;
@@ -260,6 +280,7 @@ EOF
     USE_HTTPS="true"
     SUB_PORT="$HTTPS_SUB_PORT"
 }
+
 install_panel() {
     local XUI_VERSION="v3.10.2"
     log "Установка стабильной версии панели управления 3X-UI (${XUI_VERSION})..."
@@ -272,66 +293,94 @@ install_panel() {
 
 find_best_sni() {
     SERVER_IP=$(curl -s4 --max-time 5 ifconfig.me || curl -s4 --max-time 5 api.ipify.org)
+
     if [[ "$USE_HTTPS" == "true" ]]; then
         FOUND_SNI="$USER_DOMAIN"
-        log "Используется ваш домен в качестве SNI: $FOUND_SNI"
+        REALITY_DEST="127.0.0.1:8444"
+        log "Используется ваш домен в качестве SNI: $FOUND_SNI (dest: $REALITY_DEST)"
         return
     fi
 
-    log "Параллельное сканирование всей подсети /24 и оценка кандидатов SNI..."
-    SUBNET=$(echo "$SERVER_IP" | cut -d'.' -f1-3)
+    log "Поиск крупных легитимных порталов в подсети провайдера (/22)..."
     FOUND_SNI=""
 
-    CANDIDATES=$(seq 1 254 | xargs -P 50 -I {} bash -c '
-        TARGET_IP="'"$SUBNET"'.{}"
-        [[ "$TARGET_IP" == "'"$SERVER_IP"'" ]] && exit 0
+    CANDIDATES=$(python3 - << 'EOF'
+import ssl, socket, ipaddress, urllib.request, re, subprocess
+from concurrent.futures import ThreadPoolExecutor
 
-        CERT_INFO=$(timeout 2 openssl s_client -connect "${TARGET_IP}:443" -tls1_3 -alpn h2 </dev/null 2>/dev/null || true)
-        echo "$CERT_INFO" | grep -q "TLSv1.3" || exit 0
+try:
+    my_ip = urllib.request.urlopen("https://api.ipify.org", timeout=5).read().decode().strip()
+    net = ipaddress.ip_network(f"{my_ip}/22", strict=False)
+except Exception:
+    exit(0)
 
-        DOMAIN=$(echo "$CERT_INFO" | openssl x509 -noout -subject 2>/dev/null | sed -n "s/.*CN = //p" | tr -d "* " || true)
-        [[ -z "$DOMAIN" || "$DOMAIN" != *.* ]] && exit 0
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
 
-        if [[ "$DOMAIN" =~ ^(mail|smtp|imap|pop|ns[0-9]*|dns|vps|vds|server|node|panel|cpanel|plesk|webmail|localhost|.*\.local|.*\.internal) ]]; then
-            exit 0
-        fi
+def check(ip):
+    ip_str = str(ip)
+    if ip_str == my_ip:
+        return None
+    try:
+        with socket.create_connection((ip_str, 443), timeout=1.2) as s:
+            with ctx.wrap_socket(s, server_hostname=ip_str) as ss:
+                if ss.version() != "TLSv1.3":
+                    return None
+                pem = ssl.DER_cert_to_PEM_cert(ss.getpeercert(binary_form=True))
+                out = subprocess.check_output(
+                    ["openssl", "x509", "-noout", "-ext", "subjectAltName"],
+                    input=pem.encode(), stderr=subprocess.DEVNULL
+                ).decode()
+                doms = [d.replace("DNS:", "").strip() for d in re.findall(r"DNS:[^\s,]+", out) if "*" not in d]
+                if not doms:
+                    return None
+                dom = doms[0]
+                if re.match(r"^(mail|smtp|imap|pop|ns[0-9]*|dns|vps|vds|server|node|panel|cpanel|plesk|webmail|localhost)", dom, re.I):
+                    return None
+                req = urllib.request.Request(f"https://{dom}", headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=2.0, context=ctx) as r:
+                    html = r.read(150000).decode("utf-8", errors="ignore")
+                    size = len(html)
+                    links = len(re.findall(r"<a\s", html, re.I))
+                    assets = len(re.findall(r"<(?:img|script|link)\b", html, re.I))
+                    if size > 20480 and links >= 15 and assets >= 5:
+                        bonus = 50000 if dom.count(".") == 1 else 0
+                        return (size + bonus, dom, size)
+    except Exception:
+        pass
+    return None
 
-        RESOLVED_IP=$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk "{print \$1; exit}" || true)
-        [[ "$RESOLVED_IP" != "$TARGET_IP" ]] && exit 0
+results = []
+with ThreadPoolExecutor(max_workers=100) as ex:
+    for r in ex.map(check, net.hosts()):
+        if r:
+            results.append(r)
 
-        METRICS=$(curl -sL -o /dev/null -w "%{http_code} %{size_download} %{time_total}" --max-time 3 "https://${DOMAIN}/" 2>/dev/null || echo "000 0 9.99")
-        HTTP_CODE=$(echo "$METRICS" | awk "{print \$1}")
-        PAGE_SIZE=$(echo "$METRICS" | awk "{print \$2}")
-        RESP_TIME=$(echo "$METRICS" | awk "{print \$3}")
-
-        if [[ "$HTTP_CODE" == "200" && "$PAGE_SIZE" -gt 15000 ]]; then
-            DOTS=$(echo "$DOMAIN" | tr -cd "." | wc -c)
-            BONUS=0
-            [[ "$DOTS" -eq 1 ]] && BONUS=50000
-            SCORE=$((PAGE_SIZE + BONUS))
-            echo "${SCORE} ${DOMAIN} ${PAGE_SIZE} ${RESP_TIME}"
-        fi
-    ' | sort -rn | head -n 3 || true)
+results.sort(reverse=True)
+for score, dom, size in results[:3]:
+    print(f"{dom} {size}")
+EOF
+)
 
     if [[ -n "$CANDIDATES" ]]; then
         echo ""
         echo "=================================================================="
-        echo "        ТОП НАЙДЕННЫХ СОСЕДЕЙ В ПОДСЕТИ (TLS 1.3 + HTTP/2)"
+        echo "      НАЙДЕННЫЕ ЛЕГИТИМНЫЕ ПОРТАЛЫ В ПОДСЕТИ (TLS 1.3 + H2)       "
         echo "=================================================================="
         local idx=1
         local -a TOP_DOMAINS=()
         while IFS= read -r line; do
             [[ -z "$line" ]] && continue
-            local dom size time_s size_kb
-            dom=$(echo "$line" | awk '{print $2}')
-            size=$(echo "$line" | awk '{print $3}')
-            time_s=$(echo "$line" | awk '{print $4}')
+            local dom size size_kb
+            dom=$(echo "$line" | awk '{print $1}')
+            size=$(echo "$line" | awk '{print $2}')
             size_kb=$((size / 1024))
             TOP_DOMAINS+=("$dom")
-            printf "  %d) %-30s | Размер: %4d КБ | Отклик: %ss\n" "$idx" "$dom" "$size_kb" "$time_s"
+            printf "  %d) %-30s | Размер страницы: %4d КБ\n" "$idx" "$dom" "$size_kb"
             idx=$((idx + 1))
         done <<< "$CANDIDATES"
-        echo "  0) www.microsoft.com              | Резервный глобальный SNI"
+        echo "  0) microsoft.com                  | Проверенный глобальный SNI"
         echo "=================================================================="
 
         local choice=""
@@ -339,17 +388,40 @@ find_best_sni() {
         choice="${choice// /}"
 
         if [[ "$choice" == "0" ]]; then
-            FOUND_SNI="www.microsoft.com"
+            FOUND_SNI="microsoft.com"
         elif [[ "$choice" =~ ^[1-3]$ ]] && (( choice <= ${#TOP_DOMAINS[@]} )); then
             FOUND_SNI="${TOP_DOMAINS[$((choice - 1))]}"
         else
             FOUND_SNI="${TOP_DOMAINS[0]}"
         fi
-        log "Выбран SNI для маскировки: $FOUND_SNI"
     else
-        FOUND_SNI="www.microsoft.com"
-        warn "Крупные живые соседи в подсети не найдены. Выбран резервный SNI: $FOUND_SNI"
+        warn "Крупные порталы в локальной подсети не найдены (только VPS)."
+        echo ""
+        echo "=================================================================="
+        echo "         ВЫБЕРИТЕ ПРОВЕРЕННЫЙ SNI ДЛЯ МАСКИРОВКИ REALITY          "
+        echo "=================================================================="
+        echo "  1) microsoft.com (по умолчанию)"
+        echo "  2) apple.com"
+        echo "  3) samsung.com"
+        echo "  4) amd.com"
+        echo "  5) googletagmanager.com"
+        echo "=================================================================="
+
+        local sni_choice=""
+        read -rp "Ваш выбор [1-5, Enter = 1]: " sni_choice
+        sni_choice="${sni_choice// /}"
+
+        case "$sni_choice" in
+            2) FOUND_SNI="apple.com" ;;
+            3) FOUND_SNI="samsung.com" ;;
+            4) FOUND_SNI="amd.com" ;;
+            5) FOUND_SNI="googletagmanager.com" ;;
+            *) FOUND_SNI="microsoft.com" ;;
+        esac
     fi
+
+    REALITY_DEST="${FOUND_SNI}:443"
+    log "Выбран SNI для маскировки: $FOUND_SNI (dest: $REALITY_DEST)"
 }
 
 configure_protocols() {
@@ -389,7 +461,7 @@ EOF
 
     REALITY_JSON=$(jq -n \
         --arg uuid "$USER_UUID" --arg priv "$PRIV_KEY" --arg pub "$PUB_KEY" \
-        --arg sni "$FOUND_SNI" --arg sid "$SHORT_ID" \
+        --arg sni "$FOUND_SNI" --arg dest "$REALITY_DEST" --arg sid "$SHORT_ID" \
         '{
             up: 0, down: 0, total: 0, remark: "NEXUS-REALITY-443", enable: true, expiryTime: 0,
             listen: "", port: 443, protocol: "vless",
@@ -397,7 +469,7 @@ EOF
             streamSettings: ({
                 network: "tcp", security: "reality",
                 realitySettings: {
-                    show: false, xver: 0, dest: ($sni + ":443"), serverNames: [$sni],
+                    show: false, xver: 0, dest: $dest, serverNames: [$sni],
                     privateKey: $priv, minClient: "", maxClient: "", maxTimediff: 0, shortIds: [$sid],
                     settings: {publicKey: $pub, fingerprint: "chrome", serverName: "", spiderX: "/"}
                 },
@@ -410,7 +482,7 @@ EOF
 
     XHTTP_JSON=$(jq -n \
         --arg uuid "$USER_UUID" --arg priv "$PRIV_KEY" --arg pub "$PUB_KEY" \
-        --arg sni "$FOUND_SNI" --arg sid "$SHORT_ID" --arg path "$XHTTP_PATH" \
+        --arg sni "$FOUND_SNI" --arg dest "$REALITY_DEST" --arg sid "$SHORT_ID" --arg path "$XHTTP_PATH" \
         '{
             up: 0, down: 0, total: 0, remark: "NEXUS-XHTTP-8443", enable: true, expiryTime: 0,
             listen: "", port: 8443, protocol: "vless",
@@ -418,7 +490,7 @@ EOF
             streamSettings: ({
                 network: "xhttp", security: "reality",
                 realitySettings: {
-                    show: false, xver: 0, dest: ($sni + ":443"), serverNames: [$sni],
+                    show: false, xver: 0, dest: $dest, serverNames: [$sni],
                     privateKey: $priv, minClient: "", maxClient: "", maxTimediff: 0, shortIds: [$sid],
                     settings: {publicKey: $pub, fingerprint: "chrome", serverName: "", spiderX: "/"}
                 },
@@ -456,3 +528,4 @@ deploy_files
 log "Установка NEXUS-PROXY завершена!"
 sleep 1
 /usr/local/bin/nexus
+```
