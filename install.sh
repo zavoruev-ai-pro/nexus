@@ -1,249 +1,150 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# Project:     NEXUS-PROXY (https://github.com/zavoruev-ai-pro/nexus)
-# Author:      zavoruev-ai-pro
-# Purpose:     Educational and research purposes only (Учебные и исследовательские цели)
-# Terms:       Commercial use or redistribution without permission is prohibited.
-#              Attribution to zavoruev-ai-pro/nexus is required for educational use.
-# Disclaimer:  Provided "AS IS" without warranty. The user is solely responsible
-#              for complying with applicable local laws.
-# ==============================================================================
 set -euo pipefail
 
+# ==============================================================================
+# NEXUS-PROXY v2.0.0 — Automated Installation Script (3X-UI v3.10.2+ Ready)
+# ==============================================================================
+
+INSTALL_DIR="/opt/nexus-proxy"
+ENV_FILE="${INSTALL_DIR}/config.env"
+XUI_VERSION="v3.10.2"
+
+RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-RED='\033[0;31m'
+CYAN='\033[0;36m'
 NC='\033[0m'
 
-PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INSTALL_DIR="/opt/nexus-proxy"
-PANEL_PORT=2053
-PANEL_PATH="/$(openssl rand -hex 6)"
-PANEL_USER="nx_$(openssl rand -hex 4)"
-PANEL_PASS="$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9')"
-SUB_PORT=2098
-INTERNAL_SUB_PORT=2098
-SUB_TOKEN="$(openssl rand -hex 16)"
-XRAY_BIN="/usr/local/x-ui/bin/xray-linux-amd64"
-USER_DOMAIN=""
-USE_HTTPS="false"
-REALITY_DEST=""
+log_info()  { echo -e "${CYAN}[INFO]${NC} $1"; }
+log_ok()    { echo -e "${GREEN}[OK]${NC} $1"; }
+log_warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
+log_err()   { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 
-log() { echo -e "${GREEN}[NEXUS] $1${NC}"; }
-warn() { echo -e "${YELLOW}[!] $1${NC}"; }
-err() { echo -e "${RED}[-] $1${NC}"; exit 1; }
-
-check_env() {
-    [[ $EUID -ne 0 ]] && err "Запустите установщик от имени root (sudo -i)"
-    if ! grep -qiE "ubuntu|debian" /etc/os-release; then
-        err "Поддерживаются только Ubuntu 22.04/24.04 и Debian 12."
-    fi
-    if [[ ! -f "$PROJECT_DIR/core/sub_server.py" || ! -f "$PROJECT_DIR/core/nexus-cli.sh" ]]; then
-        err "Не найдены файлы проекта в папке $PROJECT_DIR/core/"
-    fi
-}
-
-ask_domain() {
-    echo "===================================================="
-    echo "          НАСТРОЙКА ДОМЕНА И HTTPS ДЛЯ ПОДПИСКИ     "
-    echo "===================================================="
-    echo "Если у вас есть домен или поддомен, привязанный A-записью к IP этого сервера,"
-    echo "введите его ниже для выпуска TLS-сертификата, маскировки и HTTPS-подписки."
-    read -p "Введите домен (или нажмите Enter, чтобы пропустить): " USER_DOMAIN
-    USER_DOMAIN=$(echo "$USER_DOMAIN" | tr -d '[:space:]')
-}
+if [[ $EUID -ne 0 ]]; then
+    log_err "Запустите скрипт от имени root (sudo bash install.sh)"
+fi
 
 prepare_system() {
-    log "Обновление пакетов и установка зависимостей..."
+    log_info "Обновление пакетов и установка зависимостей..."
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq curl wget jq sqlite3 openssl ufw tar qrencode python3 nginx certbot python3-certbot-nginx fail2ban >/dev/null
+    apt-get install -y -qq curl wget jq sqlite3 openssl uuid-runtime python3 \
+        nginx certbot python3-certbot-nginx ufw fail2ban qrencode net-tools dnsutils
 
-    log "Активация TCP BBR..."
-    if ! grep -q "net.core.default_qdisc=fq" /etc/sysctl.conf; then
-        echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
-        echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
-        sysctl -p >/dev/null 2>&1 || true
-    fi
-
-    log "Настройка файрвола UFW и Fail2ban..."
+    log_info "Настройка базового файрвола UFW и Fail2ban..."
     ufw default deny incoming >/dev/null
     ufw default allow outgoing >/dev/null
     ufw allow 22/tcp >/dev/null
     ufw allow 80/tcp >/dev/null
     ufw allow 443/tcp >/dev/null
     ufw allow 8443/tcp >/dev/null
-    ufw allow ${PANEL_PORT}/tcp >/dev/null
-    ufw allow ${SUB_PORT}/tcp >/dev/null
-    ufw --force enable >/dev/null
+    ufw allow 2053/tcp >/dev/null
+    ufw allow 2087/tcp >/dev/null
+    echo "y" | ufw enable >/dev/null
 
-    cat > /etc/fail2ban/jail.local <<EOF
+    cat << 'EOF' > /etc/fail2ban/jail.local
 [sshd]
 enabled = true
 port = ssh
 filter = sshd
 logpath = /var/log/auth.log
-maxretry = 3
+maxretry = 5
 bantime = 3600
-findtime = 600
 EOF
-    systemctl enable --now fail2ban >/dev/null 2>&1 || true
-    systemctl restart fail2ban >/dev/null 2>&1 || true
+    systemctl enable fail2ban >/dev/null 2>&1
+    systemctl restart fail2ban >/dev/null 2>&1
+    log_ok "Система, UFW и Fail2ban настроены."
 }
 
-generate_decoy_site() {
-    local web_root="/var/www/html"
-    local site_domain="${USER_DOMAIN:-Edge Gateway}"
-    mkdir -p "$web_root"
+detect_network() {
+    SERVER_IP=$(curl -s4 --max-time 5 https://api.ipify.org || curl -s4 --max-time 5 https://ifconfig.me)
+    if [[ -z "$SERVER_IP" ]]; then
+        log_err "Не удалось определить внешний IPv4-адрес сервера."
+    fi
+    log_ok "Внешний IP сервера: ${SERVER_IP}"
+}
 
-    local themes=(
-        "Cloud Infrastructure & Edge Telemetry|Distributed node health monitoring and real-time latency analytics.|#0f172a|#38bdf8|System Operational"
-        "AI Model Inference Sandbox|Private neural network endpoint for experimental NLP and vision tasks.|#18181b|#a855f7|Cluster Ready"
-        "DevOps CI/CD Artifact Registry|Internal container mirror and automated build verification service.|#090d16|#10b981|Pipeline Active"
-        "IoT Sensor Data Aggregator|Low-latency MQTT and HTTPS telemetry collector for smart grid devices.|#111827|#f59e0b|Gateway Online"
-        "Personal Knowledge & Research Lab|Academic notes, network protocol benchmarks, and open-source drafts.|#1e1b4b|#6366f1|Node Synced"
-    )
+ask_domain_and_sni() {
+    echo ""
+    echo -e "${CYAN}=== Настройка домена и маскировки REALITY ===${NC}"
+    read -rp "Введите ваш домен/поддомен (с настроенной A-записью) или нажмите Enter для работы по IP: " USER_DOMAIN
+    USER_DOMAIN=$(echo "$USER_DOMAIN" | xargs)
 
-    local rand_idx=$((RANDOM % ${#themes[@]}))
-    local selected="${themes[$rand_idx]}"
-    local title desc bg_color accent_color status_text
-    title=$(echo "$selected" | cut -d'|' -f1)
-    desc=$(echo "$selected" | cut -d'|' -f2)
-    bg_color=$(echo "$selected" | cut -d'|' -f3)
-    accent_color=$(echo "$selected" | cut -d'|' -f4)
-    status_text=$(echo "$selected" | cut -d'|' -f5)
+    USE_HTTPS="false"
+    if [[ -n "$USER_DOMAIN" ]]; then
+        log_info "Выпуск SSL-сертификата Let's Encrypt для ${USER_DOMAIN}..."
+        systemctl stop nginx >/dev/null 2>&1 || true
+        if certbot certonly --standalone --non-interactive --agree-tos --register-unsafely-without-email -d "$USER_DOMAIN"; then
+            USE_HTTPS="true"
+            FOUND_SNI="$USER_DOMAIN"
+            REALITY_DEST="127.0.0.1:8444"
+            log_ok "Сертификат Let's Encrypt для ${USER_DOMAIN} успешно получен!"
+        else
+            log_warn "Не удалось выпустить сертификат Let's Encrypt. Переключаемся на режим работы по IP."
+            USER_DOMAIN=""
+        fi
+    fi
 
-    local node_id build_ver uptime_ms
-    node_id=$(openssl rand -hex 4 | tr '[:lower:]' '[:upper:]')
-    build_ver="v$((RANDOM % 4 + 1)).$((RANDOM % 9)).$((RANDOM % 20))"
-    uptime_ms="$((RANDOM % 45 + 12))ms"
+    if [[ "$USE_HTTPS" == "false" ]]; then
+        echo ""
+        echo "Выберите SNI для маскировки REALITY:"
+        echo "  0) www.microsoft.com (рекомендуется по умолчанию)"
+        echo "  1) www.samsung.com"
+        echo "  2) aws.amazon.com"
+        echo "  3) Ввести свой домен вручную"
+        read -rp "Ваш выбор [0-3] (по умолчанию 0): " SNI_CHOICE
+        case "${SNI_CHOICE:-0}" in
+            1) FOUND_SNI="www.samsung.com" ;;
+            2) FOUND_SNI="aws.amazon.com" ;;
+            3) read -rp "Введите SNI домен: " FOUND_SNI ;;
+            *) FOUND_SNI="www.microsoft.com" ;;
+        esac
+        REALITY_DEST="${FOUND_SNI}:443"
+        log_ok "Выбран SNI: ${FOUND_SNI} (цель: ${REALITY_DEST})"
+    fi
+}
 
-    cat << EOF > "${web_root}/index.html"
+setup_nginx_decoy() {
+    log_info "Настройка веб-заглушки Nginx и обратного прокси подписки..."
+    mkdir -p /var/www/nexus-decoy
+    cat << 'EOF' > /var/www/nexus-decoy/index.html
 <!DOCTYPE html>
 <html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title} — ${site_domain}</title>
-    <style>
-        body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: ${bg_color}; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
-        .card { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.1); border-radius: 16px; padding: 2.5rem; max-width: 520px; width: 90%; box-shadow: 0 20px 40px rgba(0,0,0,0.4); }
-        .badge { display: inline-flex; align-items: center; gap: 8px; background: rgba(255,255,255,0.08); color: ${accent_color}; padding: 6px 14px; border-radius: 999px; font-size: 0.85rem; font-weight: 600; margin-bottom: 1.5rem; }
-        .dot { width: 8px; height: 8px; border-radius: 50%; background: ${accent_color}; }
-        h1 { font-size: 1.6rem; margin: 0 0 0.75rem 0; line-height: 1.3; }
-        p { color: #94a3b8; line-height: 1.6; margin: 0 0 2rem 0; }
-        .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 1.5rem; font-size: 0.85rem; }
-        .metric span { display: block; color: #64748b; margin-bottom: 4px; }
-        .metric strong { color: #e2e8f0; font-family: monospace; font-size: 0.95rem; }
-    </style>
-</head>
-<body>
-    <div class="card">
-        <div class="badge"><span class="dot"></span>${status_text}</div>
-        <h1>${title}</h1>
-        <p>${desc}</p>
-        <div class="metrics">
-            <div class="metric"><span>NODE ID</span><strong>EU-${node_id}</strong></div>
-            <div class="metric"><span>LATENCY</span><strong>${uptime_ms}</strong></div>
-            <div class="metric"><span>BUILD</span><strong>${build_ver}</strong></div>
-        </div>
-    </div>
+<head><meta charset="UTF-8"><title>System Status</title></head>
+<body style="font-family:sans-serif;text-align:center;padding-top:15%;">
+<h2>Node Operational</h2><p>All services are running normally.</p>
 </body>
 </html>
 EOF
 
-    cat << 'EOF' > "${web_root}/robots.txt"
-User-agent: *
-Disallow: /
-EOF
-    log "Создан уникальный сайт-заглушка: ${title} (Node: EU-${node_id})"
-}
-
-setup_https_proxy() {
-    generate_decoy_site
-
-    if [[ -z "$USER_DOMAIN" ]]; then
-        cat > "/etc/nginx/sites-available/nexus-sub" <<EOF
-server {
-    listen 80 default_server;
-    server_name _;
-    root /var/www/html;
-    index index.html;
-
-    location / {
-        try_files \$uri \$uri/ =404;
-    }
-}
-EOF
-        ln -sf /etc/nginx/sites-available/nexus-sub /etc/nginx/sites-enabled/nexus-sub
-        rm -f /etc/nginx/sites-enabled/default
-        systemctl enable --now nginx >/dev/null 2>&1 || true
-        systemctl restart nginx >/dev/null 2>&1 || true
-        return
-    fi
-
-    log "Настройка Nginx и выпуск TLS-сертификата для ${USER_DOMAIN}..."
-    HTTPS_SUB_PORT=2087
-    ufw allow ${HTTPS_SUB_PORT}/tcp >/dev/null
-
-    cat > "/etc/nginx/sites-available/nexus-sub" <<EOF
-server {
-    listen 80;
-    server_name ${USER_DOMAIN};
-    root /var/www/html;
-    index index.html;
-
-    location /.well-known/acme-challenge/ {
-        root /var/www/html;
-    }
-
-    location / {
-        try_files \$uri \$uri/ =404;
-    }
-}
-EOF
-    ln -sf /etc/nginx/sites-available/nexus-sub /etc/nginx/sites-enabled/nexus-sub
-    rm -f /etc/nginx/sites-enabled/default
-    systemctl enable --now nginx >/dev/null 2>&1 || true
-    systemctl restart nginx
-
-    local SSL_CERT_PATH=""
-    local SSL_KEY_PATH=""
-
-    if certbot certonly --webroot -w /var/www/html -d "$USER_DOMAIN" --non-interactive --agree-tos --register-unsafely-without-email >/dev/null 2>&1; then
-        SSL_CERT_PATH="/etc/letsencrypt/live/${USER_DOMAIN}/fullchain.pem"
-        SSL_KEY_PATH="/etc/letsencrypt/live/${USER_DOMAIN}/privkey.pem"
-
-        mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-        cat > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh <<'HOOK'
-#!/usr/bin/env bash
-systemctl reload nginx
-systemctl restart nexus-sub >/dev/null 2>&1 || true
-HOOK
-        chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
-        systemctl enable --now certbot.timer >/dev/null 2>&1 || true
-        log "Доверенный TLS-сертификат Let's Encrypt выпущен, автопродление настроено!"
+    if [[ "$USE_HTTPS" == "true" ]]; then
+        SSL_CERT="/etc/letsencrypt/live/${USER_DOMAIN}/fullchain.pem"
+        SSL_KEY="/etc/letsencrypt/live/${USER_DOMAIN}/privkey.pem"
+        SERVER_NAME="$USER_DOMAIN"
+        SUB_PROTO="https"
+        SUB_HOST="$USER_DOMAIN"
     else
-        warn "Не удалось выпустить Let's Encrypt для ${USER_DOMAIN} (проверьте A-запись DNS)."
-        warn "Генерация резервного самоподписанного сертификата на 10 лет..."
         mkdir -p /etc/nginx/ssl
-        SSL_CERT_PATH="/etc/nginx/ssl/selfsigned.crt"
-        SSL_KEY_PATH="/etc/nginx/ssl/selfsigned.key"
+        SSL_CERT="/etc/nginx/ssl/selfsigned.crt"
+        SSL_KEY="/etc/nginx/ssl/selfsigned.key"
         openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
-            -keyout "$SSL_KEY_PATH" \
-            -out "$SSL_CERT_PATH" \
-            -subj "/CN=${USER_DOMAIN}" >/dev/null 2>&1
+            -keyout "$SSL_KEY" -out "$SSL_CERT" -subj "/CN=${SERVER_IP}" >/dev/null 2>&1
+        SERVER_NAME="_"
+        SUB_PROTO="http"
+        SUB_HOST="$SERVER_IP"
     fi
 
-    cat > "/etc/nginx/sites-available/nexus-sub" <<EOF
+    cat << EOF > /etc/nginx/sites-available/nexus-proxy
 server {
     listen 80;
-    server_name ${USER_DOMAIN};
-    root /var/www/html;
+    server_name ${SERVER_NAME};
+    root /var/www/nexus-decoy;
     index index.html;
 
-    location /.well-known/acme-challenge/ {
-        root /var/www/html;
+    location /sub/ {
+        proxy_pass http://127.0.0.1:2098/sub/;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
     }
 
     location / {
@@ -253,13 +154,11 @@ server {
 
 server {
     listen 127.0.0.1:8444 ssl http2;
-    server_name ${USER_DOMAIN};
-    root /var/www/html;
+    server_name ${SERVER_NAME};
+    ssl_certificate ${SSL_CERT};
+    ssl_certificate_key ${SSL_KEY};
+    root /var/www/nexus-decoy;
     index index.html;
-
-    ssl_certificate ${SSL_CERT_PATH};
-    ssl_certificate_key ${SSL_KEY_PATH};
-    ssl_protocols TLSv1.2 TLSv1.3;
 
     location / {
         try_files \$uri \$uri/ =404;
@@ -267,213 +166,66 @@ server {
 }
 
 server {
-    listen ${HTTPS_SUB_PORT} ssl http2;
-    server_name ${USER_DOMAIN};
-    root /var/www/html;
-    index index.html;
-
-    ssl_certificate ${SSL_CERT_PATH};
-    ssl_certificate_key ${SSL_KEY_PATH};
-    ssl_protocols TLSv1.2 TLSv1.3;
+    listen 2087 ssl http2;
+    server_name ${SERVER_NAME};
+    ssl_certificate ${SSL_CERT};
+    ssl_certificate_key ${SSL_KEY};
 
     location /sub/ {
-        proxy_pass http://127.0.0.1:${INTERNAL_SUB_PORT}/sub/;
+        proxy_pass http://127.0.0.1:2098/sub/;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header User-Agent \$http_user_agent;
     }
 
     location / {
-        try_files \$uri \$uri/ =404;
+        root /var/www/nexus-decoy;
+        index index.html;
     }
 }
 EOF
+
+    rm -f /etc/nginx/sites-enabled/default
+    ln -sf /etc/nginx/sites-available/nexus-proxy /etc/nginx/sites-enabled/nexus-proxy
+    nginx -t >/dev/null
+    systemctl enable nginx >/dev/null 2>&1
     systemctl restart nginx
-    ufw delete allow ${SUB_PORT}/tcp >/dev/null 2>&1 || true
-    USE_HTTPS="true"
-    SUB_PORT="$HTTPS_SUB_PORT"
+    log_ok "Nginx настроен и запущен."
 }
 
-install_panel() {
-    local XUI_VERSION="v3.10.2"
-    log "Установка стабильной версии панели управления 3X-UI (${XUI_VERSION})..."
-    XUI_NONINTERACTIVE=1 XUI_SSL_MODE=none bash <(curl -Ls https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh) "$XUI_VERSION" >/dev/null 2>&1 || true
-    systemctl stop x-ui
-    /usr/local/x-ui/x-ui setting -username "$PANEL_USER" -password "$PANEL_PASS" -port "$PANEL_PORT" -webBasePath "$PANEL_PATH" >/dev/null
-    systemctl start x-ui
-    sleep 3
-}
-
-find_best_sni() {
-    SERVER_IP=$(curl -s4 --max-time 5 ifconfig.me || curl -s4 --max-time 5 api.ipify.org)
-
-    if [[ "$USE_HTTPS" == "true" ]]; then
-        FOUND_SNI="$USER_DOMAIN"
-        REALITY_DEST="127.0.0.1:8444"
-        log "Используется ваш домен в качестве SNI: $FOUND_SNI (dest: $REALITY_DEST)"
-        return
-    fi
-
-    log "Поиск крупных легитимных порталов в подсети провайдера (/22)..."
-    FOUND_SNI=""
-
-    CANDIDATES=$(python3 - << 'EOF'
-import ssl, socket, ipaddress, urllib.request, re, subprocess
-from concurrent.futures import ThreadPoolExecutor
-
-try:
-    my_ip = urllib.request.urlopen("https://api.ipify.org", timeout=5).read().decode().strip()
-    net = ipaddress.ip_network(f"{my_ip}/22", strict=False)
-except Exception:
-    exit(0)
-
-ctx = ssl.create_default_context()
-ctx.check_hostname = False
-ctx.verify_mode = ssl.CERT_NONE
-
-def check(ip):
-    ip_str = str(ip)
-    if ip_str == my_ip:
-        return None
-    try:
-        with socket.create_connection((ip_str, 443), timeout=1.2) as s:
-            with ctx.wrap_socket(s, server_hostname=ip_str) as ss:
-                if ss.version() != "TLSv1.3":
-                    return None
-                pem = ssl.DER_cert_to_PEM_cert(ss.getpeercert(binary_form=True))
-                out = subprocess.check_output(
-                    ["openssl", "x509", "-noout", "-ext", "subjectAltName"],
-                    input=pem.encode(), stderr=subprocess.DEVNULL
-                ).decode()
-                doms = [d.replace("DNS:", "").strip() for d in re.findall(r"DNS:[^\s,]+", out) if "*" not in d]
-                if not doms:
-                    return None
-                dom = doms[0]
-                if re.match(r"^(mail|smtp|imap|pop|ns[0-9]*|dns|vps|vds|server|node|panel|cpanel|plesk|webmail|localhost)", dom, re.I):
-                    return None
-                req = urllib.request.Request(f"https://{dom}", headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=2.0, context=ctx) as r:
-                    html = r.read(150000).decode("utf-8", errors="ignore")
-                    size = len(html)
-                    links = len(re.findall(r"<a\s", html, re.I))
-                    assets = len(re.findall(r"<(?:img|script|link)\b", html, re.I))
-                    if size > 20480 and links >= 15 and assets >= 5:
-                        bonus = 50000 if dom.count(".") == 1 else 0
-                        return (size + bonus, dom, size)
-    except Exception:
-        pass
-    return None
-
-results = []
-with ThreadPoolExecutor(max_workers=100) as ex:
-    for r in ex.map(check, net.hosts()):
-        if r:
-            results.append(r)
-
-results.sort(reverse=True)
-for score, dom, size in results[:3]:
-    print(f"{dom} {size}")
+install_3xui() {
+    log_info "Установка панели 3X-UI (${XUI_VERSION})..."
+    if [[ ! -f /usr/local/x-ui/x-ui ]]; then
+        bash <(curl -Ls "https://raw.githubusercontent.com/MHSanaei/3x-ui/${XUI_VERSION}/install.sh") << 'EOF'
+n
 EOF
-)
-
-    if [[ -n "$CANDIDATES" ]]; then
-        echo ""
-        echo "=================================================================="
-        echo "      НАЙДЕННЫЕ ЛЕГИТИМНЫЕ ПОРТАЛЫ В ПОДСЕТИ (TLS 1.3 + H2)       "
-        echo "=================================================================="
-        local idx=1
-        local -a TOP_DOMAINS=()
-        while IFS= read -r line; do
-            [[ -z "$line" ]] && continue
-            local dom size size_kb
-            dom=$(echo "$line" | awk '{print $1}')
-            size=$(echo "$line" | awk '{print $2}')
-            size_kb=$((size / 1024))
-            TOP_DOMAINS+=("$dom")
-            printf "  %d) %-30s | Размер страницы: %4d КБ\n" "$idx" "$dom" "$size_kb"
-            idx=$((idx + 1))
-        done <<< "$CANDIDATES"
-        echo "  0) microsoft.com                  | Проверенный глобальный SNI"
-        echo "=================================================================="
-
-        local choice=""
-        read -rp "Выберите номер SNI [по умолчанию 1 - ${TOP_DOMAINS[0]}]: " choice
-        choice="${choice// /}"
-
-        if [[ "$choice" == "0" ]]; then
-            FOUND_SNI="microsoft.com"
-        elif [[ "$choice" =~ ^[1-3]$ ]] && (( choice <= ${#TOP_DOMAINS[@]} )); then
-            FOUND_SNI="${TOP_DOMAINS[$((choice - 1))]}"
-        else
-            FOUND_SNI="${TOP_DOMAINS[0]}"
-        fi
-    else
-        warn "Крупные порталы в локальной подсети не найдены (только VPS)."
-        echo ""
-        echo "=================================================================="
-        echo "         ВЫБЕРИТЕ ПРОВЕРЕННЫЙ SNI ДЛЯ МАСКИРОВКИ REALITY          "
-        echo "=================================================================="
-        echo "  1) microsoft.com (по умолчанию)"
-        echo "  2) apple.com"
-        echo "  3) samsung.com"
-        echo "  4) amd.com"
-        echo "  5) googletagmanager.com"
-        echo "=================================================================="
-
-        local sni_choice=""
-        read -rp "Ваш выбор [1-5, Enter = 1]: " sni_choice
-        sni_choice="${sni_choice// /}"
-
-        case "$sni_choice" in
-            2) FOUND_SNI="apple.com" ;;
-            3) FOUND_SNI="samsung.com" ;;
-            4) FOUND_SNI="amd.com" ;;
-            5) FOUND_SNI="googletagmanager.com" ;;
-            *) FOUND_SNI="microsoft.com" ;;
-        esac
     fi
 
-    REALITY_DEST="${FOUND_SNI}:443"
-    log "Выбран SNI для маскировки: $FOUND_SNI (dest: $REALITY_DEST)"
+    PANEL_PORT="2053"
+    PANEL_PATH="/$(openssl rand -hex 6)"
+    PANEL_USER="nx_$(openssl rand -hex 4)"
+    PANEL_PASS="$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)"
+
+    /usr/local/x-ui/x-ui setting -username "$PANEL_USER" -password "$PANEL_PASS" -port "$PANEL_PORT" -webBasePath "$PANEL_PATH" >/dev/null
+    log_ok "Панель 3X-UI настроена (случайный логин: ${PANEL_USER})."
 }
 
 configure_protocols() {
-    log "Генерация криптографических ключей и настройка протоколов..."
-    KEYS=$($XRAY_BIN x25519)
-    PRIV_KEY=$(echo "$KEYS" | awk -F': ' '/Private[[:space:]]*[Kk]ey:/ {print $2}' | tr -d '[:space:]')
-    PUB_KEY=$(echo "$KEYS" | awk -F': ' '/(Public[[:space:]]*[Kk]ey|Password)/ {print $2}' | tr -d '[:space:]')
+    log_info "Генерация ключей REALITY и настройка подключений VLESS (443 и 8443)..."
+    XRAY_BIN=$(find /usr/local/x-ui/bin -maxdepth 1 -name "xray-linux-*" | head -n 1)
+    KEYS_OUT=$("$XRAY_BIN" x25519)
+    PRIV_KEY=$(echo "$KEYS_OUT" | grep -iE "Private|PrivateKey" | awk -F': ' '{print $2}' | xargs)
+    PUB_KEY=$(echo "$KEYS_OUT" | grep -iE "Public|Password" | awk -F': ' '{print $2}' | xargs)
 
-    if [[ -z "$PRIV_KEY" || -z "$PUB_KEY" ]]; then
-        err "Не удалось сгенерировать ключи X25519. Вывод Xray: $KEYS"
-    fi
-    USER_UUID=$($XRAY_BIN uuid)
     SHORT_ID=$(openssl rand -hex 8)
+    USER_UUID=$(uuidgen)
     XHTTP_PATH="/$(openssl rand -hex 5)"
-
-    mkdir -p "$INSTALL_DIR"
-    cat > "$INSTALL_DIR/config.env" <<EOF
-SERVER_IP="$SERVER_IP"
-USER_DOMAIN="$USER_DOMAIN"
-USE_HTTPS="$USE_HTTPS"
-PANEL_PORT="$PANEL_PORT"
-PANEL_PATH="$PANEL_PATH"
-PANEL_USER="$PANEL_USER"
-PANEL_PASS="$PANEL_PASS"
-INTERNAL_SUB_PORT="$INTERNAL_SUB_PORT"
-SUB_PORT="$SUB_PORT"
-SUB_TOKEN="$SUB_TOKEN"
-SNI="$FOUND_SNI"
-PUB_KEY="$PUB_KEY"
-USER_UUID="$USER_UUID"
-SHORT_ID="$SHORT_ID"
-XHTTP_PATH="$XHTTP_PATH"
-EOF
-
-    SNIFFING_JSON='{"enabled":true,"destOverride":["http","tls","quic","fakedns"]}'
+    SUB_TOKEN=$(openssl rand -hex 16)
 
     systemctl stop x-ui
-    export PRIV_KEY PUB_KEY FOUND_SNI REALITY_DEST SHORT_ID USER_UUID XHTTP_PATH SNIFFING_JSON
-    python3 - <<'PY'
+    sleep 1
+
+    export PRIV_KEY PUB_KEY FOUND_SNI REALITY_DEST SHORT_ID USER_UUID XHTTP_PATH
+    python3 - << 'PY'
 import os, json, sqlite3, secrets
 
 conn = sqlite3.connect("/etc/x-ui/x-ui.db")
@@ -491,10 +243,15 @@ def make_client(uuid, email, flow=""):
         "totalGB": 0,
         "expiryTime": 0,
         "enable": True,
-        "tgId": "",
+        "tgId": 0,
         "subId": secrets.token_hex(8),
         "reset": 0
     }
+
+sniffing_json = json.dumps({
+    "enabled": True,
+    "destOverride": ["http", "tls", "quic", "fakedns"]
+})
 
 reality_settings = json.dumps({
     "clients": [make_client(os.environ["USER_UUID"], "main@nexus", "xtls-rprx-vision")],
@@ -508,7 +265,7 @@ reality_stream = json.dumps({
     "realitySettings": {
         "show": False,
         "xver": 0,
-        "dest": os.environ["REALITY_DEST"],
+        "target": os.environ["REALITY_DEST"],
         "serverNames": [os.environ["FOUND_SNI"]],
         "privateKey": os.environ["PRIV_KEY"],
         "minClient": "",
@@ -537,7 +294,7 @@ xhttp_stream = json.dumps({
     "realitySettings": {
         "show": False,
         "xver": 0,
-        "dest": os.environ["REALITY_DEST"],
+        "target": os.environ["REALITY_DEST"],
         "serverNames": [os.environ["FOUND_SNI"]],
         "privateKey": os.environ["PRIV_KEY"],
         "minClient": "",
@@ -554,58 +311,134 @@ xhttp_stream = json.dumps({
     "xhttpSettings": {"path": os.environ["XHTTP_PATH"], "host": "", "mode": "auto"}
 })
 
-cur.execute("""
-    INSERT INTO inbounds (user_id, up, down, total, remark, enable, expiry_time, listen, port, protocol, settings, stream_settings, tag, sniffing)
-    VALUES (1, 0, 0, 0, 'NEXUS-REALITY-443', 1, 0, '', 443, 'vless', ?, ?, 'inbound-443', ?)
-""", (reality_settings, reality_stream, os.environ["SNIFFING_JSON"]))
+sql_inb = (
+    "INSERT INTO inbounds (user_id, up, down, total, remark, enable, expiry_time, "
+    "listen, port, protocol, settings, stream_settings, tag, sniffing) "
+    "VALUES (1, 0, 0, 0, ?, 1, 0, '', ?, 'vless', ?, ?, ?, ?)"
+)
+cur.execute(sql_inb, ('NEXUS-REALITY-443', 443, reality_settings, reality_stream, 'inbound-443', sniffing_json))
 id_443 = cur.lastrowid
 
-cur.execute("""
-    INSERT INTO inbounds (user_id, up, down, total, remark, enable, expiry_time, listen, port, protocol, settings, stream_settings, tag, sniffing)
-    VALUES (1, 0, 0, 0, 'NEXUS-XHTTP-8443', 1, 0, '', 8443, 'vless', ?, ?, 'inbound-8443', ?)
-""", (xhttp_settings, xhttp_stream, os.environ["SNIFFING_JSON"]))
+cur.execute(sql_inb, ('NEXUS-XHTTP-8443', 8443, xhttp_settings, xhttp_stream, 'inbound-8443', sniffing_json))
 id_8443 = cur.lastrowid
 
-cur.execute("""
-    INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset)
-    VALUES (?, 1, 'main@nexus', 0, 0, 0, 0, 0)
-""", (id_443,))
-
-cur.execute("""
-    INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset)
-    VALUES (?, 1, 'xhttp@nexus', 0, 0, 0, 0, 0)
-""", (id_8443,))
+sql_tr = (
+    "INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset) "
+    "VALUES (?, 1, ?, 0, 0, 0, 0, 0)"
+)
+cur.execute(sql_tr, (id_443, 'main@nexus'))
+cur.execute(sql_tr, (id_8443, 'xhttp@nexus'))
 
 conn.commit()
 conn.close()
 PY
-    unset PRIV_KEY PUB_KEY FOUND_SNI REALITY_DEST SHORT_ID USER_UUID XHTTP_PATH SNIFFING_JSON
+
+    # Запускаем x-ui для первичной генерации /usr/local/x-ui/bin/config.json
     systemctl start x-ui
     sleep 3
+
+    # Синхронизируем клиентов непосредственно в рабочий config.json и перезапускаем Xray
+    python3 - << 'PY'
+import os, json
+
+cfg_path = "/usr/local/x-ui/bin/config.json"
+if os.path.exists(cfg_path):
+    with open(cfg_path, "r") as f:
+        cfg = json.load(f)
+    for inb in cfg.get("inbounds", []):
+        if inb.get("port") == 443:
+            inb["settings"]["clients"] = [{
+                "id": os.environ["USER_UUID"],
+                "flow": "xtls-rprx-vision",
+                "email": "main@nexus"
+            }]
+        elif inb.get("port") == 8443:
+            inb["settings"]["clients"] = [{
+                "id": os.environ["USER_UUID"],
+                "flow": "",
+                "email": "xhttp@nexus"
+            }]
+    with open(cfg_path, "w") as f:
+        json.dump(cfg, f, indent=2)
+PY
+
+    unset PRIV_KEY PUB_KEY FOUND_SNI REALITY_DEST SHORT_ID USER_UUID XHTTP_PATH
+    systemctl restart x-ui
+    sleep 2
+    log_ok "Подключения VLESS REALITY (443) и XHTTP (8443) активны и готовы к работе."
 }
 
 deploy_files() {
-    log "Установка модулей NEXUS-PROXY в систему..."
-    cp "$PROJECT_DIR/core/sub_server.py" "$INSTALL_DIR/sub_server.py"
-    chmod +x "$INSTALL_DIR/sub_server.py"
+    log_info "Развёртывание службы единой подписки и CLI-меню..."
+    mkdir -p "${INSTALL_DIR}/core"
 
-    cp "$PROJECT_DIR/core/nexus-cli.sh" /usr/local/bin/nexus
-    chmod +x /usr/local/bin/nexus
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -f "${SCRIPT_DIR}/core/sub_server.py" ]]; then
+        cp "${SCRIPT_DIR}/core/sub_server.py" "${INSTALL_DIR}/core/sub_server.py"
+    fi
+    if [[ -f "${SCRIPT_DIR}/nexus-cli.sh" ]]; then
+        cp "${SCRIPT_DIR}/nexus-cli.sh" /usr/local/bin/nexus
+        chmod +x /usr/local/bin/nexus
+    fi
 
-    cp "$PROJECT_DIR/systemd/nexus-sub.service" /etc/systemd/system/nexus-sub.service
+    cat << EOF > "$ENV_FILE"
+SERVER_IP="${SERVER_IP}"
+USER_DOMAIN="${USER_DOMAIN}"
+USE_HTTPS="${USE_HTTPS}"
+SNI="${FOUND_SNI}"
+PUB_KEY="${PUB_KEY}"
+SHORT_ID="${SHORT_ID}"
+USER_UUID="${USER_UUID}"
+XHTTP_PATH="${XHTTP_PATH}"
+SUB_TOKEN="${SUB_TOKEN}"
+PANEL_PORT="${PANEL_PORT}"
+PANEL_PATH="${PANEL_PATH}"
+PANEL_USER="${PANEL_USER}"
+PANEL_PASS="${PANEL_PASS}"
+EOF
+    chmod 600 "$ENV_FILE"
+
+    cat << EOF > /etc/systemd/system/nexus-sub.service
+[Unit]
+Description=NEXUS-PROXY Unified Subscription Server
+After=network.target x-ui.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=${INSTALL_DIR}
+ExecStart=/usr/bin/python3 ${INSTALL_DIR}/core/sub_server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
     systemctl daemon-reload
-    systemctl enable --now nexus-sub.service >/dev/null 2>&1
+    systemctl enable nexus-sub >/dev/null 2>&1
+    systemctl restart nexus-sub
+    log_ok "Служба подписки nexus-sub запущена."
 }
 
-check_env
-ask_domain
-prepare_system
-setup_https_proxy
-install_panel
-find_best_sni
-configure_protocols
-deploy_files
+main() {
+    prepare_system
+    detect_network
+    ask_domain_and_sni
+    setup_nginx_decoy
+    install_3xui
+    configure_protocols
+    deploy_files
 
-log "Установка NEXUS-PROXY завершена!"
-sleep 1
-/usr/local/bin/nexus
+    echo ""
+    echo -e "${GREEN}================================================================${NC}"
+    echo -e "${GREEN}   NEXUS-PROXY успешно установлен и готов к работе!             ${NC}"
+    echo -e "${GREEN}================================================================${NC}"
+    echo -e "Управление и QR-коды: выполните команду ${CYAN}nexus${NC}"
+    echo -e "Логин панели 3X-UI:   ${YELLOW}${PANEL_USER}${NC}"
+    echo -e "Пароль панели 3X-UI:  ${YELLOW}${PANEL_PASS}${NC}"
+    echo -e "Путь панели 3X-UI:    ${YELLOW}${PANEL_PATH}${NC}"
+    echo -e "${GREEN}================================================================${NC}"
+}
+
+main "$@"
