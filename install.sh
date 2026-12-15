@@ -19,7 +19,7 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="/opt/nexus-proxy"
 PANEL_PORT=2053
 PANEL_PATH="/$(openssl rand -hex 6)"
-PANEL_USER="admin"
+PANEL_USER="nx_$(openssl rand -hex 4)"
 PANEL_PASS="$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9')"
 SUB_PORT=2098
 INTERNAL_SUB_PORT=2098
@@ -47,7 +47,7 @@ ask_domain() {
     echo "===================================================="
     echo "          НАСТРОЙКА ДОМЕНА И HTTPS ДЛЯ ПОДПИСКИ     "
     echo "===================================================="
-    echo "Если у вас есть домен, привязанный A-записью к IP этого сервера,"
+    echo "Если у вас есть домен или поддомен, привязанный A-записью к IP этого сервера,"
     echo "введите его ниже для выпуска TLS-сертификата, маскировки и HTTPS-подписки."
     read -p "Введите домен (или нажмите Enter, чтобы пропустить): " USER_DOMAIN
     USER_DOMAIN=$(echo "$USER_DOMAIN" | tr -d '[:space:]')
@@ -57,7 +57,7 @@ prepare_system() {
     log "Обновление пакетов и установка зависимостей..."
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq curl wget jq sqlite3 openssl ufw tar qrencode python3 nginx certbot python3-certbot-nginx >/dev/null
+    apt-get install -y -qq curl wget jq sqlite3 openssl ufw tar qrencode python3 nginx certbot python3-certbot-nginx fail2ban >/dev/null
 
     log "Активация TCP BBR..."
     if ! grep -q "net.core.default_qdisc=fq" /etc/sysctl.conf; then
@@ -66,7 +66,9 @@ prepare_system() {
         sysctl -p >/dev/null 2>&1 || true
     fi
 
-    log "Настройка файрвола UFW..."
+    log "Настройка файрвола UFW и Fail2ban..."
+    ufw default deny incoming >/dev/null
+    ufw default allow outgoing >/dev/null
     ufw allow 22/tcp >/dev/null
     ufw allow 80/tcp >/dev/null
     ufw allow 443/tcp >/dev/null
@@ -74,6 +76,19 @@ prepare_system() {
     ufw allow ${PANEL_PORT}/tcp >/dev/null
     ufw allow ${SUB_PORT}/tcp >/dev/null
     ufw --force enable >/dev/null
+
+    cat > /etc/fail2ban/jail.local <<EOF
+[sshd]
+enabled = true
+port = ssh
+filter = sshd
+logpath = /var/log/auth.log
+maxretry = 3
+bantime = 3600
+findtime = 600
+EOF
+    systemctl enable --now fail2ban >/dev/null 2>&1 || true
+    systemctl restart fail2ban >/dev/null 2>&1 || true
 }
 
 generate_decoy_site() {
@@ -454,82 +469,119 @@ SHORT_ID="$SHORT_ID"
 XHTTP_PATH="$XHTTP_PATH"
 EOF
 
-    REALITY_SETTINGS=$(jq -n --arg uuid "$USER_UUID" '{
-        clients: [{id: $uuid, flow: "xtls-rprx-vision", email: "main@nexus", limitIp: 0, totalGB: 0, expiryTime: 0, enable: true}],
-        decryption: "none",
-        fallbacks: []
-    }')
-
-    REALITY_STREAM=$(jq -n --arg priv "$PRIV_KEY" --arg pub "$PUB_KEY" --arg sni "$FOUND_SNI" --arg dest "$REALITY_DEST" --arg sid "$SHORT_ID" '{
-        network: "tcp",
-        security: "reality",
-        realitySettings: {
-            show: false,
-            xver: 0,
-            dest: $dest,
-            serverNames: [$sni],
-            privateKey: $priv,
-            minClient: "",
-            maxClient: "",
-            maxTimediff: 0,
-            shortIds: [$sid],
-            settings: {publicKey: $pub, fingerprint: "chrome", serverName: "", spiderX: "/"}
-        },
-        tcpSettings: {acceptProxyProtocol: false, header: {type: "none"}}
-    }')
-
-    XHTTP_SETTINGS=$(jq -n --arg uuid "$USER_UUID" '{
-        clients: [{id: $uuid, flow: "", email: "xhttp@nexus", limitIp: 0, totalGB: 0, expiryTime: 0, enable: true}],
-        decryption: "none",
-        fallbacks: []
-    }')
-
-    XHTTP_STREAM=$(jq -n --arg priv "$PRIV_KEY" --arg pub "$PUB_KEY" --arg sni "$FOUND_SNI" --arg dest "$REALITY_DEST" --arg sid "$SHORT_ID" --arg path "$XHTTP_PATH" '{
-        network: "xhttp",
-        security: "reality",
-        realitySettings: {
-            show: false,
-            xver: 0,
-            dest: $dest,
-            serverNames: [$sni],
-            privateKey: $priv,
-            minClient: "",
-            maxClient: "",
-            maxTimediff: 0,
-            shortIds: [$sid],
-            settings: {publicKey: $pub, fingerprint: "chrome", serverName: "", spiderX: "/"}
-        },
-        xhttpSettings: {path: $path, host: "", mode: "auto"}
-    }')
-
     SNIFFING_JSON='{"enabled":true,"destOverride":["http","tls","quic","fakedns"]}'
 
     systemctl stop x-ui
-    export REALITY_SETTINGS REALITY_STREAM XHTTP_SETTINGS XHTTP_STREAM SNIFFING_JSON
+    export PRIV_KEY PUB_KEY FOUND_SNI REALITY_DEST SHORT_ID USER_UUID XHTTP_PATH SNIFFING_JSON
     python3 - <<'PY'
-import os, sqlite3
+import os, json, sqlite3, secrets
 
 conn = sqlite3.connect("/etc/x-ui/x-ui.db")
 cur = conn.cursor()
 
+cur.execute("DELETE FROM client_traffics WHERE email IN ('main@nexus', 'xhttp@nexus')")
 cur.execute("DELETE FROM inbounds WHERE port IN (443, 8443)")
 
-cur.execute("""
-    INSERT INTO inbounds (user_id, up, down, total, remark, enable, expiry_time, listen, port, protocol, settings, stream_settings, tag, sniffing)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-""", (1, 0, 0, 0, "NEXUS-REALITY-443", 1, 0, "", 443, "vless", os.environ["REALITY_SETTINGS"], os.environ["REALITY_STREAM"], "inbound-443", os.environ["SNIFFING_JSON"]))
+def make_client(uuid, email, flow=""):
+    return {
+        "id": uuid,
+        "flow": flow,
+        "email": email,
+        "limitIp": 0,
+        "totalGB": 0,
+        "expiryTime": 0,
+        "enable": True,
+        "tgId": "",
+        "subId": secrets.token_hex(8),
+        "reset": 0
+    }
+
+reality_settings = json.dumps({
+    "clients": [make_client(os.environ["USER_UUID"], "main@nexus", "xtls-rprx-vision")],
+    "decryption": "none",
+    "fallbacks": []
+})
+
+reality_stream = json.dumps({
+    "network": "tcp",
+    "security": "reality",
+    "realitySettings": {
+        "show": False,
+        "xver": 0,
+        "dest": os.environ["REALITY_DEST"],
+        "serverNames": [os.environ["FOUND_SNI"]],
+        "privateKey": os.environ["PRIV_KEY"],
+        "minClient": "",
+        "maxClient": "",
+        "maxTimediff": 0,
+        "shortIds": [os.environ["SHORT_ID"]],
+        "settings": {
+            "publicKey": os.environ["PUB_KEY"],
+            "fingerprint": "chrome",
+            "serverName": "",
+            "spiderX": "/"
+        }
+    },
+    "tcpSettings": {"acceptProxyProtocol": False, "header": {"type": "none"}}
+})
+
+xhttp_settings = json.dumps({
+    "clients": [make_client(os.environ["USER_UUID"], "xhttp@nexus", "")],
+    "decryption": "none",
+    "fallbacks": []
+})
+
+xhttp_stream = json.dumps({
+    "network": "xhttp",
+    "security": "reality",
+    "realitySettings": {
+        "show": False,
+        "xver": 0,
+        "dest": os.environ["REALITY_DEST"],
+        "serverNames": [os.environ["FOUND_SNI"]],
+        "privateKey": os.environ["PRIV_KEY"],
+        "minClient": "",
+        "maxClient": "",
+        "maxTimediff": 0,
+        "shortIds": [os.environ["SHORT_ID"]],
+        "settings": {
+            "publicKey": os.environ["PUB_KEY"],
+            "fingerprint": "chrome",
+            "serverName": "",
+            "spiderX": "/"
+        }
+    },
+    "xhttpSettings": {"path": os.environ["XHTTP_PATH"], "host": "", "mode": "auto"}
+})
 
 cur.execute("""
     INSERT INTO inbounds (user_id, up, down, total, remark, enable, expiry_time, listen, port, protocol, settings, stream_settings, tag, sniffing)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-""", (1, 0, 0, 0, "NEXUS-XHTTP-8443", 1, 0, "", 8443, "vless", os.environ["XHTTP_SETTINGS"], os.environ["XHTTP_STREAM"], "inbound-8443", os.environ["SNIFFING_JSON"]))
+    VALUES (1, 0, 0, 0, 'NEXUS-REALITY-443', 1, 0, '', 443, 'vless', ?, ?, 'inbound-443', ?)
+""", (reality_settings, reality_stream, os.environ["SNIFFING_JSON"]))
+id_443 = cur.lastrowid
+
+cur.execute("""
+    INSERT INTO inbounds (user_id, up, down, total, remark, enable, expiry_time, listen, port, protocol, settings, stream_settings, tag, sniffing)
+    VALUES (1, 0, 0, 0, 'NEXUS-XHTTP-8443', 1, 0, '', 8443, 'vless', ?, ?, 'inbound-8443', ?)
+""", (xhttp_settings, xhttp_stream, os.environ["SNIFFING_JSON"]))
+id_8443 = cur.lastrowid
+
+cur.execute("""
+    INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset)
+    VALUES (?, 1, 'main@nexus', 0, 0, 0, 0, 0)
+""", (id_443,))
+
+cur.execute("""
+    INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset)
+    VALUES (?, 1, 'xhttp@nexus', 0, 0, 0, 0, 0)
+""", (id_8443,))
 
 conn.commit()
 conn.close()
 PY
-    unset REALITY_SETTINGS REALITY_STREAM XHTTP_SETTINGS XHTTP_STREAM SNIFFING_JSON
+    unset PRIV_KEY PUB_KEY FOUND_SNI REALITY_DEST SHORT_ID USER_UUID XHTTP_PATH SNIFFING_JSON
     systemctl start x-ui
-    sleep 2
+    sleep 3
 }
 
 deploy_files() {
