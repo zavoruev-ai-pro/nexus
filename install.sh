@@ -362,7 +362,6 @@ if os.path.exists(cfg_path):
         json.dump(cfg, f, indent=2)
 PY
 
-    unset PRIV_KEY PUB_KEY FOUND_SNI REALITY_DEST SHORT_ID USER_UUID XHTTP_PATH
     systemctl restart x-ui
     sleep 2
     log_ok "Подключения VLESS REALITY (443) и XHTTP (8443) активны и готовы к работе."
@@ -385,6 +384,7 @@ deploy_files() {
 SERVER_IP="${SERVER_IP}"
 USER_DOMAIN="${USER_DOMAIN}"
 USE_HTTPS="${USE_HTTPS}"
+SUB_PORT="2087"
 SNI="${FOUND_SNI}"
 PUB_KEY="${PUB_KEY}"
 SHORT_ID="${SHORT_ID}"
@@ -397,6 +397,8 @@ PANEL_USER="${PANEL_USER}"
 PANEL_PASS="${PANEL_PASS}"
 EOF
     chmod 600 "$ENV_FILE"
+
+    unset PRIV_KEY PUB_KEY FOUND_SNI REALITY_DEST SHORT_ID USER_UUID XHTTP_PATH
 
     cat << EOF > /etc/systemd/system/nexus-sub.service
 [Unit]
