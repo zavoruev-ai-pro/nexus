@@ -263,15 +263,23 @@ configure_protocols() {
 
     export PRIV_KEY PUB_KEY FOUND_SNI REALITY_DEST SHORT_ID USER_UUID XHTTP_PATH
     python3 - << 'PY'
-import os, json, sqlite3, secrets
+import os, json, sqlite3, secrets, time
 
 conn = sqlite3.connect("/etc/x-ui/x-ui.db")
 cur = conn.cursor()
 
+# Очистка предыдущих записей NEXUS во всех таблицах 3X-UI v3.10.2
+cur.execute("DELETE FROM client_inbounds WHERE inbound_id IN (SELECT id FROM inbounds WHERE port IN (443, 8443))")
+cur.execute("DELETE FROM client_inbounds WHERE client_id IN (SELECT id FROM clients WHERE email IN ('main@nexus', 'xhttp@nexus'))")
+cur.execute("DELETE FROM clients WHERE email IN ('main@nexus', 'xhttp@nexus')")
 cur.execute("DELETE FROM client_traffics WHERE email IN ('main@nexus', 'xhttp@nexus')")
 cur.execute("DELETE FROM inbounds WHERE port IN (443, 8443)")
 
-def make_client(uuid, email, flow=""):
+sub_id_main = secrets.token_hex(8)
+sub_id_xhttp = secrets.token_hex(8)
+now_ms = int(time.time() * 1000)
+
+def make_client(uuid, email, sub_id, flow=""):
     return {
         "id": uuid,
         "flow": flow,
@@ -281,7 +289,7 @@ def make_client(uuid, email, flow=""):
         "expiryTime": 0,
         "enable": True,
         "tgId": 0,
-        "subId": secrets.token_hex(8),
+        "subId": sub_id,
         "reset": 0
     }
 
@@ -291,7 +299,7 @@ sniffing_json = json.dumps({
 })
 
 reality_settings = json.dumps({
-    "clients": [make_client(os.environ["USER_UUID"], "main@nexus", "xtls-rprx-vision")],
+    "clients": [make_client(os.environ["USER_UUID"], "main@nexus", sub_id_main, "xtls-rprx-vision")],
     "decryption": "none",
     "fallbacks": []
 })
@@ -320,7 +328,7 @@ reality_stream = json.dumps({
 })
 
 xhttp_settings = json.dumps({
-    "clients": [make_client(os.environ["USER_UUID"], "xhttp@nexus", "")],
+    "clients": [make_client(os.environ["USER_UUID"], "xhttp@nexus", sub_id_xhttp, "")],
     "decryption": "none",
     "fallbacks": []
 })
@@ -366,6 +374,21 @@ sql_tr = (
 cur.execute(sql_tr, (id_443, 'main@nexus'))
 cur.execute(sql_tr, (id_8443, 'xhttp@nexus'))
 
+# Регистрация клиентов в глобальной таблице clients и привязка через client_inbounds (3X-UI v3.10.2+)
+sql_client = (
+    "INSERT INTO clients (email, sub_id, uuid, flow, total_gb, expiry_time, enable, tg_id, comment, created_at, updated_at) "
+    "VALUES (?, ?, ?, ?, 0, 0, 1, 0, ?, ?, ?)"
+)
+cur.execute(sql_client, ('main@nexus', sub_id_main, os.environ["USER_UUID"], 'xtls-rprx-vision', 'NEXUS REALITY 443', now_ms, now_ms))
+client_id_443 = cur.lastrowid
+
+cur.execute(sql_client, ('xhttp@nexus', sub_id_xhttp, os.environ["USER_UUID"], '', 'NEXUS XHTTP 8443', now_ms, now_ms))
+client_id_8443 = cur.lastrowid
+
+sql_link = "INSERT INTO client_inbounds (client_id, inbound_id, flow_override, created_at) VALUES (?, ?, ?, ?)"
+cur.execute(sql_link, (client_id_443, id_443, 'xtls-rprx-vision', now_ms))
+cur.execute(sql_link, (client_id_8443, id_8443, '', now_ms))
+
 conn.commit()
 conn.close()
 PY
@@ -399,7 +422,7 @@ PY
 
     systemctl restart x-ui
     sleep 2
-    log_ok "Подключения VLESS REALITY (443) и XHTTP (8443) активны и готовы к работе."
+    log_ok "Подключения VLESS REALITY (443) и XHTTP (8443) активны и зарегистрированы в разделе «Клиенты»."
 }
 
 deploy_files() {
