@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import base64
 import json
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 CONFIG_PATH = "/opt/nexus-proxy/config.env"
@@ -35,7 +36,6 @@ def build_singbox_config(env):
                 {"tag": "local-dns", "address": "local", "detour": "direct"}
             ],
             "rules": [
-                {"outbound": ["any"], "server": "local-dns"},
                 {"domain_suffix": direct_domains, "server": "local-dns"}
             ],
             "final": "remote-dns",
@@ -55,15 +55,8 @@ def build_singbox_config(env):
             {
                 "type": "selector",
                 "tag": "proxy",
-                "outbounds": ["auto", "NEXUS-REALITY", "NEXUS-XHTTP", "direct"],
-                "default": "auto"
-            },
-            {
-                "type": "urltest",
-                "tag": "auto",
-                "outbounds": ["NEXUS-REALITY", "NEXUS-XHTTP"],
-                "url": "https://www.gstatic.com/generate_204",
-                "interval": "3m"
+                "outbounds": ["NEXUS-REALITY", "direct"],
+                "default": "NEXUS-REALITY"
             },
             {
                 "type": "vless",
@@ -72,28 +65,6 @@ def build_singbox_config(env):
                 "server_port": 443,
                 "uuid": env["USER_UUID"],
                 "flow": "xtls-rprx-vision",
-                "tls": {
-                    "enabled": True,
-                    "server_name": env["SNI"],
-                    "utls": {"enabled": True, "fingerprint": "chrome"},
-                    "reality": {
-                        "enabled": True,
-                        "public_key": env["PUB_KEY"],
-                        "short_id": env["SHORT_ID"]
-                    }
-                }
-            },
-            {
-                "type": "vless",
-                "tag": "NEXUS-XHTTP",
-                "server": server_addr,
-                "server_port": 8443,
-                "uuid": env["USER_UUID"],
-                "transport": {
-                    "type": "xhttp",
-                    "path": env["XHTTP_PATH"],
-                    "mode": "auto"
-                },
                 "tls": {
                     "enabled": True,
                     "server_name": env["SNI"],
@@ -184,8 +155,9 @@ def build_base64_links(env):
         if env.get("USE_HTTPS") == "true" and env.get("USER_DOMAIN")
         else env["SERVER_IP"]
     )
+    encoded_path = urllib.parse.quote(env["XHTTP_PATH"], safe="")
     l1 = f"vless://{env['USER_UUID']}@{server_addr}:443?type=tcp&security=reality&pbk={env['PUB_KEY']}&fp=chrome&sni={env['SNI']}&sid={env['SHORT_ID']}&spx=%2F&flow=xtls-rprx-vision#NEXUS-REALITY"
-    l2 = f"vless://{env['USER_UUID']}@{server_addr}:8443?type=xhttp&path={env['XHTTP_PATH']}&mode=auto&security=reality&pbk={env['PUB_KEY']}&fp=chrome&sni={env['SNI']}&sid={env['SHORT_ID']}&spx=%2F#NEXUS-XHTTP"
+    l2 = f"vless://{env['USER_UUID']}@{server_addr}:8443?type=xhttp&path={encoded_path}&mode=auto&security=reality&pbk={env['PUB_KEY']}&fp=chrome&sni={env['SNI']}&sid={env['SHORT_ID']}&spx=%2F#NEXUS-XHTTP"
     raw = f"{l1}\n{l2}".encode("utf-8")
     return base64.b64encode(raw).decode("utf-8")
 
@@ -205,15 +177,12 @@ class SubHandler(BaseHTTPRequestHandler):
         self.send_header("Profile-Title", "NEXUS PROXY")
         self.send_header("Profile-Update-Interval", "12")
 
-        # Sing-box клиенты (Hiddify, Karing, NekoBox)
         if any(k in ua for k in ["hiddify", "sing-box", "karing", "nekobox", "nekoray"]):
             body = build_singbox_config(env).encode("utf-8")
             self.send_header("Content-Type", "application/json; charset=utf-8")
-        # Clash / Mihomo клиенты (роутеры, FlClash, Stash)
         elif any(k in ua for k in ["clash", "flclash", "mihomo", "stash"]):
             body = build_clash_config(env).encode("utf-8")
             self.send_header("Content-Type", "text/yaml; charset=utf-8")
-        # Xray клиенты (Happ, v2rayNG, v2rayN, Streisand, Shadowrocket)
         else:
             body = build_base64_links(env).encode("utf-8")
             self.send_header("Content-Type", "text/plain; charset=utf-8")

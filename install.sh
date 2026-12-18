@@ -372,10 +372,10 @@ deploy_files() {
     mkdir -p "${INSTALL_DIR}/core"
 
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [[ -f "${SCRIPT_DIR}/core/sub_server.py" ]]; then
-        cp "${SCRIPT_DIR}/core/sub_server.py" "${INSTALL_DIR}/core/sub_server.py"
-    fi
-    if [[ -f "${SCRIPT_DIR}/nexus-cli.sh" ]]; then
+    if [[ -f "${SCRIPT_DIR}/core/nexus-cli.sh" ]]; then
+        cp "${SCRIPT_DIR}/core/nexus-cli.sh" /usr/local/bin/nexus
+        chmod +x /usr/local/bin/nexus
+    elif [[ -f "${SCRIPT_DIR}/nexus-cli.sh" ]]; then
         cp "${SCRIPT_DIR}/nexus-cli.sh" /usr/local/bin/nexus
         chmod +x /usr/local/bin/nexus
     fi
