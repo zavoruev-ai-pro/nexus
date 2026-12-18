@@ -1,3 +1,8 @@
+# `README.md` — Финальная эталонная версия (v2.0.0)
+
+Перед сохранением в `D:\VPN_myProject\Nexus\README.md` убедитесь, что в VS Code выбран формат окончания строк **LF**.
+
+```markdown
 # NEXUS-PROXY
 
 [![Release](https://img.shields.io/github/v/release/zavoruev-ai-pro/nexus?style=flat-square&color=blue)](https://github.com/zavoruev-ai-pro/nexus/releases/latest)
@@ -15,7 +20,7 @@
   * `NEXUS-REALITY-443` — VLESS + TCP + REALITY + Vision (`xtls-rprx-vision`) на порту `443`.
   * `NEXUS-XHTTP-8443` — VLESS + XHTTP + REALITY на порту `8443` для сложных сетевых условий.
 * **Автоматическая маскировка (SNI / Decoy):**
-  * Поддержка собственного домена/поддомена с автоматическим выпуском SSL-сертификата Let's Encrypt и локальной веб-заглушкой Nginx (`127.0.0.1:8444`).
+  * Поддержка собственного домена/поддомена с автоматическим выпуском SSL-сертификата Let's Encrypt (`--webroot` + автопродление) и локальной веб-заглушкой Nginx (`127.0.0.1:8444`).
   * Режим работы без домена (по IP) с выбором проверенного внешнего SNI.
 * **Единая подписка (`nexus-sub`):**
   * Автоматически распознаёт клиентское приложение по `User-Agent` и отдаёт готовый профиль в нужном формате (Base64-ссылки для **Happ**, **v2rayNG**, **Streisand**; JSON-конфигурация Sing-box с умной маршрутизацией локальных доменов `.kz` и `.ru` напрямую для **Hiddify**, **Karing**, **NekoBox**).
@@ -26,6 +31,7 @@
   * Преднастроенный файрвол UFW (`default deny incoming`) и защита SSH от перебора паролей через Fail2ban.
 
 ---
+
 ## Рекомендуемые клиентские приложения
 
 Для стабильной работы с **Xray-core v26.10+** (включая поддержку постквантового обмена ключами `X25519MLKEM768` и транспорта `XHTTP`) используйте актуальные версии клиентов:
@@ -38,6 +44,7 @@
 | **Android / iOS / ПК** | **Hiddify / Karing** (на базе `sing-box 1.14.5+`) | Только `REALITY (443)` | Устаревшие версии на базе `sing-box < 1.14.5` не смогут подключиться к REALITY. Транспорт `XHTTP` не поддерживается ядром `sing-box`. |
 | **Роутеры / ПК** | **Mihomo / FlClash / Stash** | Только `REALITY (443)` | Используйте актуальные версии ядра Mihomo. |
 
+---
 
 ## Системные требования
 
@@ -49,12 +56,11 @@
 
 ## Быстрая установка
 
-Подключитесь к серверу по SSH и запустите установку одной командой:
+Подключитесь к серверу по SSH и запустите установку одной командой (работает и под `root`, и под пользователем с правами `sudo`):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/zavoruev-ai-pro/nexus/main/quick-install.sh)
-```
 sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/zavoruev-ai-pro/nexus/main/quick-install.sh)'
+```
 
 Или скачайте и запустите релиз вручную:
 
@@ -64,7 +70,7 @@ tar -xzf nexus-proxy.tar.gz
 sudo bash install.sh
 ```
 
-После завершения установки выполните команду `nexus` для вызова интерактивного меню управления и просмотра QR-кодов.
+После завершения установки выполните команду `sudo nexus` для вызова интерактивного меню управления и просмотра QR-кодов.
 
 ---
 
@@ -77,6 +83,8 @@ sudo bash install.sh
 ```bash
 adduser nexusadmin
 usermod -aG sudo nexusadmin
+groups nexusadmin
+
 mkdir -p /home/nexusadmin/.ssh
 chmod 700 /home/nexusadmin/.ssh
 touch /home/nexusadmin/.ssh/authorized_keys
@@ -84,26 +92,27 @@ chmod 600 /home/nexusadmin/.ssh/authorized_keys
 chown -R nexusadmin:nexusadmin /home/nexusadmin/.ssh
 ```
 
-### 2. Генерация и копирование SSH-ключа (на вашем ПК)
+### 2. Генерация и копирование SSH-ключа (на вашем ПК в PowerShell)
 
 Если вы используете отдельный ключ для сервера:
 
 ```powershell
 ssh-keygen -t ed25519 -f $env:USERPROFILE\.ssh\id_ed25519_nexus
-type $env:USERPROFILE\.ssh\id_ed25519_nexus.pub | ssh nexusadmin@ВАШ_IP_СЕРВЕРА "cat >> ~/.ssh/authorized_keys"
+Get-Content $env:USERPROFILE\.ssh\id_ed25519_nexus.pub | ssh nexusadmin@ВАШ_IP_СЕРВЕРА "cat >> ~/.ssh/authorized_keys"
 ```
 
 ### 3. Отключение входа `root` и парольной аутентификации (на сервере)
 
-Убедитесь, что вход под `nexusadmin` по ключу работает, после чего создайте конфигурацию усиления SSH:
+Убедитесь, что вход под `nexusadmin` по ключу работает (`ssh nexus`), после чего создайте конфигурацию усиления SSH:
 
 ```bash
-cat << 'EOF' | sudo tee /etc/ssh/sshd_config.d/99-hardening.conf
+sudo tee /etc/ssh/sshd_config.d/99-hardening.conf > /dev/null << 'EOF'
 PermitRootLogin no
 PasswordAuthentication no
 PubkeyAuthentication yes
 ChallengeResponseAuthentication no
 UsePAM yes
+MaxAuthTries 3
 EOF
 sudo sshd -t && sudo systemctl restart ssh
 ```
@@ -148,17 +157,16 @@ Host nexus-panel
    ```bash
    ssh nexus-panel
    ```
-2. Откройте в браузере локальный адрес (подставив секретный путь `PANEL_PATH` из меню `nexus`):
+2. Откройте в браузере локальный адрес (подставив секретный путь `PANEL_PATH` из меню `sudo nexus`):
    ```text
    http://127.0.0.1:2053/ваш_секретный_путь
    ```
-3. Чтобы остановить фоновый туннель в терминале, нажмите `Ctrl + C`.
 
 ---
 
 ## Управление и диагностика
 
-* Вызов меню управления и QR-кодов: `nexus`
+* Вызов меню управления и QR-кодов: `sudo nexus`
 * Проверка статуса служб:
   ```bash
   sudo systemctl status x-ui nexus-sub nginx fail2ban --no-pager
@@ -167,3 +175,4 @@ Host nexus-panel
   ```bash
   sudo grep -E '"id":|"email":' /usr/local/x-ui/bin/config.json
   ```
+```

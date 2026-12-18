@@ -8,6 +8,9 @@ set -euo pipefail
 INSTALL_DIR="/opt/nexus-proxy"
 ENV_FILE="${INSTALL_DIR}/config.env"
 XUI_VERSION="v3.10.2"
+INTERNAL_SUB_PORT="2098"
+SUB_PORT="2087"
+PANEL_PORT="2053"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -38,8 +41,8 @@ prepare_system() {
     ufw allow 80/tcp >/dev/null
     ufw allow 443/tcp >/dev/null
     ufw allow 8443/tcp >/dev/null
-    ufw allow 2053/tcp >/dev/null
-    ufw allow 2087/tcp >/dev/null
+    ufw allow ${PANEL_PORT}/tcp >/dev/null
+    ufw allow ${SUB_PORT}/tcp >/dev/null
     echo "y" | ufw enable >/dev/null
 
     cat << 'EOF' > /etc/fail2ban/jail.local
@@ -71,14 +74,55 @@ ask_domain_and_sni() {
     USER_DOMAIN=$(echo "$USER_DOMAIN" | xargs)
 
     USE_HTTPS="false"
+    mkdir -p /var/www/nexus-decoy
+    cat << 'EOF' > /var/www/nexus-decoy/index.html
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>System Status</title></head>
+<body style="font-family:sans-serif;text-align:center;padding-top:15%;">
+<h2>Node Operational</h2><p>All services are running normally.</p>
+</body>
+</html>
+EOF
+
     if [[ -n "$USER_DOMAIN" ]]; then
-        log_info "Выпуск SSL-сертификата Let's Encrypt для ${USER_DOMAIN}..."
-        systemctl stop nginx >/dev/null 2>&1 || true
-        if certbot certonly --standalone --non-interactive --agree-tos --register-unsafely-without-email -d "$USER_DOMAIN"; then
+        log_info "Подготовка Nginx для проверки домена и выпуска SSL-сертификата Let's Encrypt для ${USER_DOMAIN}..."
+        cat << EOF > /etc/nginx/sites-available/nexus-proxy
+server {
+    listen 80;
+    server_name ${USER_DOMAIN};
+    root /var/www/nexus-decoy;
+    index index.html;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/nexus-decoy;
+    }
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+EOF
+        rm -f /etc/nginx/sites-enabled/default
+        ln -sf /etc/nginx/sites-available/nexus-proxy /etc/nginx/sites-enabled/nexus-proxy
+        nginx -t >/dev/null
+        systemctl enable nginx >/dev/null 2>&1
+        systemctl restart nginx
+
+        if certbot certonly --webroot -w /var/www/nexus-decoy --non-interactive --agree-tos --register-unsafely-without-email -d "$USER_DOMAIN"; then
             USE_HTTPS="true"
             FOUND_SNI="$USER_DOMAIN"
             REALITY_DEST="127.0.0.1:8444"
-            log_ok "Сертификат Let's Encrypt для ${USER_DOMAIN} успешно получен!"
+
+            mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+            cat << 'HOOK' > /etc/letsencrypt/renewal-hooks/deploy/reload-nexus.sh
+#!/usr/bin/env bash
+systemctl reload nginx
+systemctl restart nexus-sub >/dev/null 2>&1 || true
+HOOK
+            chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nexus.sh
+            systemctl enable --now certbot.timer >/dev/null 2>&1 || true
+            log_ok "Сертификат Let's Encrypt для ${USER_DOMAIN} выпущен, автопродление через webroot настроено!"
         else
             log_warn "Не удалось выпустить сертификат Let's Encrypt. Переключаемся на режим работы по IP."
             USER_DOMAIN=""
@@ -106,23 +150,11 @@ ask_domain_and_sni() {
 
 setup_nginx_decoy() {
     log_info "Настройка веб-заглушки Nginx и обратного прокси подписки..."
-    mkdir -p /var/www/nexus-decoy
-    cat << 'EOF' > /var/www/nexus-decoy/index.html
-<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="UTF-8"><title>System Status</title></head>
-<body style="font-family:sans-serif;text-align:center;padding-top:15%;">
-<h2>Node Operational</h2><p>All services are running normally.</p>
-</body>
-</html>
-EOF
 
     if [[ "$USE_HTTPS" == "true" ]]; then
         SSL_CERT="/etc/letsencrypt/live/${USER_DOMAIN}/fullchain.pem"
         SSL_KEY="/etc/letsencrypt/live/${USER_DOMAIN}/privkey.pem"
         SERVER_NAME="$USER_DOMAIN"
-        SUB_PROTO="https"
-        SUB_HOST="$USER_DOMAIN"
     else
         mkdir -p /etc/nginx/ssl
         SSL_CERT="/etc/nginx/ssl/selfsigned.crt"
@@ -130,8 +162,6 @@ EOF
         openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
             -keyout "$SSL_KEY" -out "$SSL_CERT" -subj "/CN=${SERVER_IP}" >/dev/null 2>&1
         SERVER_NAME="_"
-        SUB_PROTO="http"
-        SUB_HOST="$SERVER_IP"
     fi
 
     cat << EOF > /etc/nginx/sites-available/nexus-proxy
@@ -141,10 +171,15 @@ server {
     root /var/www/nexus-decoy;
     index index.html;
 
+    location /.well-known/acme-challenge/ {
+        root /var/www/nexus-decoy;
+    }
+
     location /sub/ {
-        proxy_pass http://127.0.0.1:2098/sub/;
+        proxy_pass http://127.0.0.1:${INTERNAL_SUB_PORT}/sub/;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header User-Agent \$http_user_agent;
     }
 
     location / {
@@ -157,6 +192,7 @@ server {
     server_name ${SERVER_NAME};
     ssl_certificate ${SSL_CERT};
     ssl_certificate_key ${SSL_KEY};
+    ssl_protocols TLSv1.2 TLSv1.3;
     root /var/www/nexus-decoy;
     index index.html;
 
@@ -166,15 +202,17 @@ server {
 }
 
 server {
-    listen 2087 ssl http2;
+    listen ${SUB_PORT} ssl http2;
     server_name ${SERVER_NAME};
     ssl_certificate ${SSL_CERT};
     ssl_certificate_key ${SSL_KEY};
+    ssl_protocols TLSv1.2 TLSv1.3;
 
     location /sub/ {
-        proxy_pass http://127.0.0.1:2098/sub/;
+        proxy_pass http://127.0.0.1:${INTERNAL_SUB_PORT}/sub/;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header User-Agent \$http_user_agent;
     }
 
     location / {
@@ -200,7 +238,6 @@ n
 EOF
     fi
 
-    PANEL_PORT="2053"
     PANEL_PATH="/$(openssl rand -hex 6)"
     PANEL_USER="nx_$(openssl rand -hex 4)"
     PANEL_PASS="$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)"
@@ -333,11 +370,9 @@ conn.commit()
 conn.close()
 PY
 
-    # Запускаем x-ui для первичной генерации /usr/local/x-ui/bin/config.json
     systemctl start x-ui
     sleep 3
 
-    # Синхронизируем клиентов непосредственно в рабочий config.json и перезапускаем Xray
     python3 - << 'PY'
 import os, json
 
@@ -372,6 +407,11 @@ deploy_files() {
     mkdir -p "${INSTALL_DIR}/core"
 
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -f "${SCRIPT_DIR}/core/sub_server.py" ]]; then
+        cp "${SCRIPT_DIR}/core/sub_server.py" "${INSTALL_DIR}/core/sub_server.py"
+        chmod +x "${INSTALL_DIR}/core/sub_server.py"
+    fi
+
     if [[ -f "${SCRIPT_DIR}/core/nexus-cli.sh" ]]; then
         cp "${SCRIPT_DIR}/core/nexus-cli.sh" /usr/local/bin/nexus
         chmod +x /usr/local/bin/nexus
@@ -384,7 +424,8 @@ deploy_files() {
 SERVER_IP="${SERVER_IP}"
 USER_DOMAIN="${USER_DOMAIN}"
 USE_HTTPS="${USE_HTTPS}"
-SUB_PORT="2087"
+INTERNAL_SUB_PORT="${INTERNAL_SUB_PORT}"
+SUB_PORT="${SUB_PORT}"
 SNI="${FOUND_SNI}"
 PUB_KEY="${PUB_KEY}"
 SHORT_ID="${SHORT_ID}"
@@ -436,7 +477,7 @@ main() {
     echo -e "${GREEN}================================================================${NC}"
     echo -e "${GREEN}   NEXUS-PROXY успешно установлен и готов к работе!             ${NC}"
     echo -e "${GREEN}================================================================${NC}"
-    echo -e "Управление и QR-коды: выполните команду ${CYAN}nexus${NC}"
+    echo -e "Управление и QR-коды: выполните команду ${CYAN}sudo nexus${NC}"
     echo -e "Логин панели 3X-UI:   ${YELLOW}${PANEL_USER}${NC}"
     echo -e "Пароль панели 3X-UI:  ${YELLOW}${PANEL_PASS}${NC}"
     echo -e "Путь панели 3X-UI:    ${YELLOW}${PANEL_PATH}${NC}"
